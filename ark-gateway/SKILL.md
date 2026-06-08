@@ -1,0 +1,225 @@
+---
+name: ark-gateway
+description: >-
+  Governs coding for the enterprise internal MaaS Gateway (Go data plane, Java
+  admin/billing). Use when implementing, refactoring, reviewing, or planning
+  gateway, SSE proxy, API key auth, rate limiting, circuit breaker, failover,
+  Kafka billing, Redis quota, or any code in this repository aligned with
+  PROJECT_FINAL_PLAN.md.
+---
+
+# Enterprise MaaS Gateway — Agent Rules
+
+## Source of Truth
+
+Before non-trivial changes, read [PROJECT_FINAL_PLAN.md](../../PROJECT_FINAL_PLAN.md).
+
+- **Authoritative**: `PROJECT_FINAL_PLAN.md`
+- **Historical / draft**: `PROJECT_DESIGN.md`
+- **MVP reference only**: `day10-sse.go`, `gateway_config.go`, `store/`
+
+If docs conflict, follow `PROJECT_FINAL_PLAN.md`.
+
+## Project Identity
+
+This is an **internal enterprise MaaS Gateway**, not a public API marketplace or Chat UI.
+
+Core value:
+
+1. Employees use **Gateway API Keys**; upstream keys never leave the platform.
+2. Governance is **per Gateway API Key**: auth, rate limit, quota, billing, audit.
+3. **SSE hot path stays non-blocking**; billing and heavy I/O are async.
+4. **Control plane / data plane / billing plane** stay separated.
+
+## Service Boundaries (Do Not Blur)
+
+| Service | Language | Owns |
+|---------|----------|------|
+| **Go Edge Gateway** | Go | Auth filter, rate limit, balance precheck, router, circuit breaker, SSE proxy, Kafka produce |
+| **Java Control Admin** | Java | Tenant, user, API key CRUD, channel, rate policy, balance top-up, config publish |
+| **Java Billing Engine** | Java | Kafka consume, ConcurrentHashMap aggregate (batch flush via double buffer), Redis Lua deduct, billing ledger |
+
+**Forbidden cross-boundary moves:**
+
+- Do not put CRUD admin APIs in Go Gateway.
+- Do not put SSE forwarding in Java services.
+- Do not sync MySQL billing writes on every SSE chunk in Gateway.
+- Do not expose upstream provider keys to clients.
+
+## Hot Path Rules (Go Gateway)
+
+The request pipeline order is fixed:
+
+```text
+Auth → RateLimit → BalancePrecheck → Router/Canary → CircuitBreaker → SSE Proxy → Async BillingEvent
+```
+
+### SSE proxy invariants
+
+- Use line-based SSE read (`ReadString('\n')`), not blind `io.Copy`.
+- Call `http.Flusher.Flush()` after each chunk write.
+- Set `DisableCompression: true` on upstream HTTP transport.
+- **Before first chunk reaches client**: no response body, no `WriteHeader(200)` for stream.
+- On downstream disconnect: cancel upstream `context` immediately.
+- Main goroutine: read upstream → write downstream → light stats only.
+- Token counting / billing assembly: separate goroutine or post-stream, never block flush.
+
+### Failover invariants
+
+- **Only first-chunk timeout** triggers seamless failover in Alpha.
+- Flow: close current upstream → pick next CLOSED channel → re-probe → then start client SSE.
+- Do **not** retry same upstream with full timeout again.
+- Do **not** promise mid-stream seamless resume in Alpha (content already sent is irreversible).
+- Log failover to console + `failover_events`; annotate `request_logs` with `upstream_source` and `failover`.
+
+### Circuit breaker
+
+- Per-channel state: `CLOSED → OPEN → HALF_OPEN → CLOSED`.
+- OPEN channels are skipped by router; recovery via cooldown + health probe + one real request in HALF_OPEN.
+- Phase 1: in-process memory is acceptable; do not block hot path on probe.
+
+## Auth & Keys
+
+- Client auth: `Authorization: Bearer <gateway-api-key>` (OpenAI style).
+- Store **key hash** in MySQL; plaintext shown once at creation.
+- Logs use **key_prefix** only; never log full keys.
+- Upstream keys: server-side only, encrypted at rest in production.
+
+## Rate Limit & Quota
+
+- Dimensions: RPM, TPM, daily request, daily token; all scoped to **api_key_id**.
+- Use **Redis Lua** for atomic check-and-deduct across Gateway replicas.
+- Reject before upstream call: `429` + `Retry-After` for rate limit; `402` (or agreed code) for balance.
+- TPM: pre-hold estimated input tokens; reconcile after stream `usage`.
+
+Redis key prefix (do not invent new patterns without updating docs):
+
+```text
+auth:apikey:{hash}
+rate:apikey:{apiKeyId}:rpm
+rate:apikey:{apiKeyId}:tpm
+quota:apikey:{apiKeyId}:daily_req
+quota:apikey:{apiKeyId}:daily_tok
+balance:tenant:{tenantId}
+```
+
+## Async Billing
+
+- Gateway emits `BillingEvent` **after stream ends** (success or terminal failure with usage).
+- Produce to Kafka; never sync-deduct balance in SSE loop.
+- Billing Engine: Kafka → ConcurrentHashMap aggregate (double buffer swap) → batch Redis Lua deduct → batch ledger write.
+- Events must be idempotent (`eventId` / `requestId`).
+
+## Code Placement
+
+### Target Go layout (migrate from MVP, do not grow monolith)
+
+```text
+gateway/
+  internal/auth
+  internal/ratelimit
+  internal/router
+  internal/circuitbreaker
+  internal/proxy/sse
+  internal/billing
+  internal/config
+  internal/observability
+```
+
+### MVP files
+
+- `day10-sse.go` is **experiment / regression reference**, not the production main.
+- When extracting a validated pattern from MVP, move it into `gateway/internal/...` and add a test.
+- Do not keep adding production features only to `day10-sse.go`.
+
+## Implementation Workflow
+
+When asked to implement a feature:
+
+1. **Classify** which plane it belongs to (Gateway / Admin / Billing).
+2. **Check** `PROJECT_FINAL_PLAN.md` Day plan — stay in Alpha scope unless user expands.
+3. **Minimize diff** — match existing naming, error shapes, config style.
+4. **Preserve hot path** — no new blocking I/O in SSE loop.
+5. **Add observability** — trace_id, upstream channel, failover flag, token fields.
+6. **Verify** — `go build` for Go; note migration SQL if schema changes.
+
+## Out of Scope (Alpha Unless Explicitly Requested)
+
+- Chat web UI
+- Mid-stream cross-upstream resume
+- ClickHouse / K8s / Prometheus (post-Alpha)
+- Full OpenAI API surface (models list, embeddings, images) beyond agreed endpoints
+- Replacing all new-api features
+- Storing Gateway key plaintext in DB
+
+## API Surface (Phase 1)
+
+**Gateway (client-facing):**
+
+```text
+POST /v1/chat/completions   # stream=true primary path
+```
+
+**Admin (internal):**
+
+```text
+POST   /api/tenants
+POST   /api/tenants/{id}/keys
+PUT    /api/keys/{id}/ratelimit
+POST   /api/tenants/{id}/balance
+PUT    /api/channels/{id}/weight
+```
+
+Prefer OpenAI-compatible request/response bodies; gateway translates only where necessary.
+
+## Error & Audit Conventions
+
+Audit every `/v1/chat/completions` call with at least:
+
+`trace_id`, `api_key_id`, `model`, `upstream_source`, `failover`, `status`, `error_code`, `http_status`, token counts, `ttfb_ms`, `duration_ms`.
+
+Standard client error JSON shape (align with OpenAI where possible):
+
+```json
+{"error":{"code":"invalid_api_key","message":"..."}}
+```
+
+## Testing Expectations
+
+For Gateway changes, provide or update:
+
+- `curl.exe` / PowerShell script under `scripts/` for SSE (`-N`, `Authorization: Bearer`)
+- Failover demo: shorten first-chunk timeout or mock slow primary
+- Rate limit: concurrent requests showing `429`
+
+Run build after Go changes:
+
+```bash
+go build ./...
+```
+
+If only MVP files compile in this repo, build the touched packages explicitly.
+
+## Anti-Patterns (Reject in Review)
+
+| Anti-pattern | Why |
+|--------------|-----|
+| Username header instead of Bearer Gateway key | Breaks OpenAI compatibility |
+| Sync MySQL insert per SSE line | Blocks hot path |
+| `io.Copy` for SSE | Breaks flush / first-chunk probe |
+| Failover after bytes sent to client | Client sees garbled stream |
+| Same-upstream full-timeout retry | Doubles user wait |
+| Java service holding long-lived SSE | Wrong runtime for C10K streams |
+| New Redis key namespaces without doc update | Ops confusion |
+| Growing `day10-sse.go` without modular extract | Blocks production structure |
+
+## When Unsure
+
+1. Re-read [PROJECT_FINAL_PLAN.md](../../PROJECT_FINAL_PLAN.md) §6 (关键技术决策).
+2. Prefer **fail closed** on auth/rate limit/balance.
+3. Prefer **fast failover** over **slow retry** on first-chunk timeout.
+4. Ask user before expanding Alpha scope (ClickHouse, K8s, full protocol parity).
+
+## Additional Reference
+
+- Module details, 15-day plan, entity list: [reference.md](reference.md)
