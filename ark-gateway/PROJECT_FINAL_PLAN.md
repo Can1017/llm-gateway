@@ -240,14 +240,12 @@ Go Edge Gateway Config Cache
 
 系统分为三大服务：
 
-1. **Go Edge Gateway**  
-   数据面，负责请求热路径：鉴权、限流、路由、SSE 转发、熔断、故障转移、事件投递。
-
-2. **Java Control Admin**  
-   控制面，负责租户、员工、API Key、渠道、配额、余额、策略、灰度配置管理。
-
-3. **Java Billing Engine**  
-   计费面，负责消费 Gateway 事件，聚合用量，扣减余额，生成账单流水。
+1. **Go Edge Gateway**
+  数据面，负责请求热路径：鉴权、限流、路由、SSE 转发、熔断、故障转移、事件投递。
+2. **Java Control Admin**
+  控制面，负责租户、员工、API Key、渠道、配额、余额、策略、灰度配置管理。
+3. **Java Billing Engine**
+  计费面，负责消费 Gateway 事件，聚合用量，扣减余额，生成账单流水。
 
 ### 4.2 请求主链路
 
@@ -479,6 +477,16 @@ config:version                     -> global config version
 
 熔断状态第一阶段可以只放 Gateway 进程内存；多副本一致性不是第一阶段强需求。后续如需跨节点共享，可将状态摘要写入 Redis。
 
+### 5.4 内部结算与财务级定价策略 (Internal Transfer Pricing)
+
+本系统摒弃传统开源网关模糊的“虚拟倍率”计费，采用以十万分之一法币（Micro-currency）为基准的绝对值定价模型。平台超管通过 Java Control Admin 独立维护各模型（按 Prompt / Completion）的单价策略。
+
+此架构赋予了企业极大的管控弹性，支持三种核心运营模式：
+
+- 上游成本透传 (Cost Passthrough)：超管随上游供应商（如百炼）调价而同步更新，实现财务精准对账。
+- 恒定内部结算价 (Fixed Internal Pricing)：屏蔽外部价格战干扰，向各业务线提供稳定的内部算力结算价，保障部门预算的稳定性。
+- 价格杠杆与算力补贴 (Subsidies & Promotions)：通过将自研模型定价为 0，或提高昂贵外采模型的单价，利用价格杠杆引导企业内部的流量走向。
+
 ---
 
 ## 6. 关键技术决策
@@ -556,8 +564,7 @@ SSE 转发时，主 goroutine 只负责读上游、写下游、记录轻量统�
 
 交付：
 
-- MySQL DDL：tenant、user、api_key、channel、model_mapping、rate_limit、balance。
-- Flyway / Liquibase 迁移脚本。
+- MySQL DDL：tenant、user、admin_user、api_key、channel、model_mapping、rate_limit、balance。
 - 初始化测试数据。
 
 验收：
