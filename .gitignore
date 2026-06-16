@@ -1,0 +1,31 @@
+# Go
+gateway/bin/
+*.exe
+*.test
+*.out
+
+# Java
+admin/target/
+billing/target/
+target/
+*.class
+*.jar
+!.mvn/wrapper/maven-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Env & secrets
+.env
+.env.local
+*.pem
+
+# Logs
+*.log

@@ -102,11 +102,11 @@ Table: `failover_events`
 | Component | Choice |
 |-----------|--------|
 | Edge Gateway | Go 1.22+, stdlib HTTP or Gin only if already adopted |
-| Admin | Java 17, Spring Boot 3 |
-| Billing | Java 17, Kafka, ConcurrentHashMap (double buffer batch flush), Redis Lua |
+| Admin | Java 21, Spring Boot 3 |
+| Billing | Java 21, Kafka, ConcurrentHashMap (double buffer batch flush), Redis Lua |
 | Cache / rate / balance | Redis 7 |
 | Config truth | MySQL 8 |
-| Event bus | Kafka 3.x |
+| Event bus | Kafka 3.x (`apache/kafka`) |
 
 ## MVP Files → Production Mapping
 

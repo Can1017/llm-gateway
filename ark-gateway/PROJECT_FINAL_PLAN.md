@@ -416,9 +416,9 @@ class WindowAccumulator {
 
 ```java
 // 创建快照，原子替换，然后异步处理快照
-ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot = activeMap;
-activeMap = new ConcurrentHashMap<>();
-executor.submit(() -> flushSnapshot(snapshot));
+//ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot = activeMap;
+//activeMap = new ConcurrentHashMap<>();
+//executor.submit(() -> flushSnapshot(snapshot));
 ```
 
 **关键设计：**
@@ -538,7 +538,7 @@ SSE 转发时，主 goroutine 只负责读上游、写下游、记录轻量统�
 目标：15 天内完成一个可演示、可压测、架构边界清晰的企业 MaaS Gateway Alpha 版本。  
 范围聚焦：Go Gateway 数据面 + Java Admin 基础控制面 + Java Billing Engine 最小闭环。
 
-### Day 1：工程初始化与边界确认
+### Day 1：工程初始化与边界确认 (已完成)
 
 交付：
 
