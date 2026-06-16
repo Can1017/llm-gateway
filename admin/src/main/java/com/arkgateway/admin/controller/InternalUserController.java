@@ -1,6 +1,5 @@
 package com.arkgateway.admin.controller;
 
-import com.arkgateway.admin.common.AdminUserContext;
 import com.arkgateway.admin.common.ApiResponse;
 import com.arkgateway.admin.common.PageResult;
 import com.arkgateway.admin.dto.user.CreateInternalUserRequest;
@@ -18,7 +17,6 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -37,49 +35,36 @@ public class InternalUserController {
     }
 
     @PostMapping
-    public ApiResponse<InternalUserResponse> create(
-            @RequestHeader("X-Admin-User-Id") Long adminUserId,
-            @Valid @RequestBody CreateInternalUserRequest request) {
-        AdminUserContext operator = adminAuthService.getCurrentAdmin(adminUserId);
-        return ApiResponse.ok(internalUserService.create(request, operator));
+    public ApiResponse<InternalUserResponse> create(@Valid @RequestBody CreateInternalUserRequest request) {
+        return ApiResponse.ok(internalUserService.create(request, adminAuthService.requireCurrentAdmin()));
     }
 
     @GetMapping("/{id}")
-    public ApiResponse<InternalUserResponse> getById(
-            @RequestHeader("X-Admin-User-Id") Long adminUserId,
-            @PathVariable Long id) {
-        AdminUserContext operator = adminAuthService.getCurrentAdmin(adminUserId);
-        return ApiResponse.ok(internalUserService.getById(id, operator));
+    public ApiResponse<InternalUserResponse> getById(@PathVariable Long id) {
+        return ApiResponse.ok(internalUserService.getById(id, adminAuthService.requireCurrentAdmin()));
     }
 
     @GetMapping
     public ApiResponse<PageResult<InternalUserResponse>> list(
-            @RequestHeader("X-Admin-User-Id") Long adminUserId,
             @RequestParam(required = false) Long departmentId,
             @RequestParam(required = false) String keyword,
             @RequestParam(required = false) Integer status,
             @RequestParam(defaultValue = "1") long pageNo,
             @RequestParam(defaultValue = "20") long pageSize) {
-        AdminUserContext operator = adminAuthService.getCurrentAdmin(adminUserId);
         InternalUserQuery query = new InternalUserQuery(departmentId, keyword, status, pageNo, pageSize);
-        return ApiResponse.ok(internalUserService.list(query, operator));
+        return ApiResponse.ok(internalUserService.list(query, adminAuthService.requireCurrentAdmin()));
     }
 
     @PutMapping("/{id}")
     public ApiResponse<InternalUserResponse> update(
-            @RequestHeader("X-Admin-User-Id") Long adminUserId,
             @PathVariable Long id,
             @Valid @RequestBody UpdateInternalUserRequest request) {
-        AdminUserContext operator = adminAuthService.getCurrentAdmin(adminUserId);
-        return ApiResponse.ok(internalUserService.update(id, request, operator));
+        return ApiResponse.ok(internalUserService.update(id, request, adminAuthService.requireCurrentAdmin()));
     }
 
     @DeleteMapping("/{id}")
-    public ApiResponse<Void> delete(
-            @RequestHeader("X-Admin-User-Id") Long adminUserId,
-            @PathVariable Long id) {
-        AdminUserContext operator = adminAuthService.getCurrentAdmin(adminUserId);
-        internalUserService.delete(id, operator);
+    public ApiResponse<Void> delete(@PathVariable Long id) {
+        internalUserService.delete(id, adminAuthService.requireCurrentAdmin());
         return ApiResponse.ok(null);
     }
 }

@@ -6,9 +6,7 @@ import com.arkgateway.admin.dto.tenant.CreateTenantRequest;
 import com.arkgateway.admin.dto.tenant.TenantQuery;
 import com.arkgateway.admin.dto.tenant.TenantResponse;
 import com.arkgateway.admin.dto.tenant.UpdateTenantRequest;
-import org.springframework.stereotype.Service;
 
-@Service
 public interface TenantService {
 
     TenantResponse create(CreateTenantRequest request, AdminUserContext operator);

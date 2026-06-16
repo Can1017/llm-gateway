@@ -396,8 +396,8 @@ ON DUPLICATE KEY UPDATE
 -- Password for both local admin users: password123
 INSERT INTO `admin_user` (`id`, `username`, `password_hash`, `role`, `tenant_id`, `status`)
 VALUES
-  (1, 'admin', '$2a$10$wE0v0.sSIfN0oZfWn22xH.3W.bI/1Rofm0BOf.wD/eB0r03r2xP2K', 'SUPER_ADMIN', NULL, 1),
-  (2, 'tenant_user', '$2a$10$wE0v0.sSIfN0oZfWn22xH.3W.bI/1Rofm0BOf.wD/eB0r03r2xP2K', 'TENANT_ADMIN', 1, 1)
+  (1, 'admin', '$2a$10$hE4qy1BCFbcUn3dy1pAXLuU13CKk5JXWFVpyT/nBNnyC7EV8N5aZK', 'SUPER_ADMIN', NULL, 1),
+  (2, 'tenant_user', '$2a$10$hE4qy1BCFbcUn3dy1pAXLuU13CKk5JXWFVpyT/nBNnyC7EV8N5aZK', 'TENANT_ADMIN', 1, 1)
 ON DUPLICATE KEY UPDATE
   `password_hash` = VALUES(`password_hash`),
   `role` = VALUES(`role`),

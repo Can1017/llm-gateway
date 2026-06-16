@@ -6,9 +6,7 @@ import com.arkgateway.admin.dto.admin.AdminUserQuery;
 import com.arkgateway.admin.dto.admin.AdminUserResponse;
 import com.arkgateway.admin.dto.admin.CreateAdminUserRequest;
 import com.arkgateway.admin.dto.admin.UpdateAdminUserRequest;
-import org.springframework.stereotype.Service;
 
-@Service
 public interface AdminUserService {
 
     AdminUserResponse createAdmin(CreateAdminUserRequest request, AdminUserContext operator);

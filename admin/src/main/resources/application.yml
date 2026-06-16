@@ -33,3 +33,9 @@ management:
   endpoint:
     health:
       show-details: when_authorized
+
+ark:
+  admin:
+    jwt:
+      secret: ${ADMIN_JWT_SECRET:ark-gateway-admin-jwt-secret-change-me-in-production}
+      expiration-seconds: ${ADMIN_JWT_EXPIRATION_SECONDS:86400}

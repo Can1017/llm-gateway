@@ -1,6 +1,5 @@
 package com.arkgateway.admin.controller;
 
-import com.arkgateway.admin.common.AdminUserContext;
 import com.arkgateway.admin.common.ApiResponse;
 import com.arkgateway.admin.dto.apikey.ApiKeyResponse;
 import com.arkgateway.admin.dto.apikey.CreateApiKeyRequest;
@@ -15,7 +14,6 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -34,27 +32,19 @@ public class ApiKeyController {
 
     @PostMapping("/tenants/{tenantId}/keys")
     public ApiResponse<CreateApiKeyResult> createForTenant(
-            @RequestHeader("X-Admin-User-Id") Long adminUserId,
             @PathVariable Long tenantId,
             @Valid @RequestBody CreateApiKeyRequest request) {
-        AdminUserContext operator = adminAuthService.getCurrentAdmin(adminUserId);
-        return ApiResponse.ok(apiKeyService.createForTenant(tenantId, request, operator));
+        return ApiResponse.ok(apiKeyService.createForTenant(tenantId, request, adminAuthService.requireCurrentAdmin()));
     }
 
     @GetMapping("/keys/{id}")
-    public ApiResponse<ApiKeyResponse> getById(
-            @RequestHeader("X-Admin-User-Id") Long adminUserId,
-            @PathVariable Long id) {
-        AdminUserContext operator = adminAuthService.getCurrentAdmin(adminUserId);
-        return ApiResponse.ok(apiKeyService.getById(id, operator));
+    public ApiResponse<ApiKeyResponse> getById(@PathVariable Long id) {
+        return ApiResponse.ok(apiKeyService.getById(id, adminAuthService.requireCurrentAdmin()));
     }
 
     @PutMapping("/keys/{id}/disable")
-    public ApiResponse<Void> disable(
-            @RequestHeader("X-Admin-User-Id") Long adminUserId,
-            @PathVariable Long id) {
-        AdminUserContext operator = adminAuthService.getCurrentAdmin(adminUserId);
-        apiKeyService.disable(id, operator);
+    public ApiResponse<Void> disable(@PathVariable Long id) {
+        apiKeyService.disable(id, adminAuthService.requireCurrentAdmin());
         return ApiResponse.ok(null);
     }
 }
