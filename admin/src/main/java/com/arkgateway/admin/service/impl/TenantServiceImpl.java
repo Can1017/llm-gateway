@@ -15,12 +15,14 @@ import com.arkgateway.admin.service.BalanceService;
 import com.arkgateway.admin.service.TenantService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
 import java.util.List;
 
+@Slf4j
 @Service
 public class TenantServiceImpl implements TenantService {
 
@@ -45,6 +47,8 @@ public class TenantServiceImpl implements TenantService {
         tenant.setStatus(EntityStatus.ENABLED.getCode());
         tenantMapper.insert(tenant);
         balanceService.initTenantBalance(tenant.getId());
+        log.info("Tenant created: id={}, code={}, name={}, by={}",
+                tenant.getId(), tenant.getCode(), tenant.getName(), operator.username());
 
         return toResponse(tenant);
     }
@@ -101,6 +105,8 @@ public class TenantServiceImpl implements TenantService {
         }
 
         tenantMapper.updateById(tenant);
+        log.info("Tenant updated: id={}, code={}, status={}, by={}",
+                tenant.getId(), tenant.getCode(), tenant.getStatus(), operator.username());
         return toResponse(requireTenant(id));
     }
 
@@ -109,6 +115,7 @@ public class TenantServiceImpl implements TenantService {
         assertSuperAdmin(operator);
         requireTenant(id);
         tenantMapper.deleteById(id);
+        log.info("Tenant deleted: id={}, by={}", id, operator.username());
     }
 
     private void assertSuperAdmin(AdminUserContext operator) {

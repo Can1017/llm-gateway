@@ -19,6 +19,7 @@ import com.arkgateway.admin.service.BalanceService;
 import com.arkgateway.admin.service.InternalUserService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -26,6 +27,7 @@ import org.springframework.util.StringUtils;
 import java.util.List;
 import java.util.Objects;
 
+@Slf4j
 @Service
 public class InternalUserServiceImpl implements InternalUserService {
 
@@ -61,6 +63,8 @@ public class InternalUserServiceImpl implements InternalUserService {
         user.setStatus(EntityStatus.ENABLED.getCode());
         internalUserMapper.insert(user);
         balanceService.initUserBalance(user.getId());
+        log.info("Internal user created: id={}, tenantId={}, username={}, userType={}, by={}",
+                user.getId(), user.getTenantId(), user.getUsername(), user.getUserType(), operator.username());
 
         return toResponse(user);
     }
@@ -128,6 +132,8 @@ public class InternalUserServiceImpl implements InternalUserService {
         }
 
         internalUserMapper.updateById(user);
+        log.info("Internal user updated: id={}, tenantId={}, username={}, status={}, by={}",
+                user.getId(), user.getTenantId(), user.getUsername(), user.getStatus(), operator.username());
         return toResponse(requireInternalUser(id));
     }
 
@@ -136,6 +142,7 @@ public class InternalUserServiceImpl implements InternalUserService {
         InternalUser user = requireInternalUser(id);
         assertCanAccessTenant(operator, user.getTenantId());
         internalUserMapper.deleteById(id);
+        log.info("Internal user deleted: id={}, tenantId={}, by={}", id, user.getTenantId(), operator.username());
     }
 
     private Long resolveWritableTenantId(AdminUserContext operator, Long requestTenantId) {

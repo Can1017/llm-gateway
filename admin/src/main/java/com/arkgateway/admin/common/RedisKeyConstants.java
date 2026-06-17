@@ -9,6 +9,11 @@ public final class RedisKeyConstants {
     public static final String AUTH_API_KEY_PREFIX = "auth:apikey:";
     public static final String BALANCE_TENANT_PREFIX = "balance:tenant:";
     public static final String BALANCE_USER_PREFIX = "balance:user:";
+    public static final String CONFIG_VERSION = "config:version";
+    public static final String CONFIG_CHANNEL_PREFIX = "config:channel:";
+    public static final String CONFIG_MODEL_MAPPINGS_PREFIX = "config:model:mappings:";
+    public static final String CONFIG_MODEL_PRICE_PREFIX = "config:model:price:";
+    public static final String GATEWAY_CONFIG_SYNC_TOPIC = "gateway-config-sync";
 
     private RedisKeyConstants() {
     }
@@ -27,5 +32,17 @@ public final class RedisKeyConstants {
 
     public static String balanceUser(Long userId) {
         return BALANCE_USER_PREFIX + userId;
+    }
+
+    public static String configChannel(Long channelId) {
+        return CONFIG_CHANNEL_PREFIX + channelId;
+    }
+
+    public static String configModelMappings(String gatewayModelName) {
+        return CONFIG_MODEL_MAPPINGS_PREFIX + gatewayModelName;
+    }
+
+    public static String configModelPrice(String modelName) {
+        return CONFIG_MODEL_PRICE_PREFIX + modelName;
     }
 }

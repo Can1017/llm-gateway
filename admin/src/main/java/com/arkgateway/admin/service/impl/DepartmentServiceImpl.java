@@ -18,6 +18,7 @@ import com.arkgateway.admin.mapper.TenantMapper;
 import com.arkgateway.admin.service.DepartmentService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -25,6 +26,7 @@ import org.springframework.util.StringUtils;
 import java.util.List;
 import java.util.Objects;
 
+@Slf4j
 @Service
 public class DepartmentServiceImpl implements DepartmentService {
 
@@ -54,6 +56,8 @@ public class DepartmentServiceImpl implements DepartmentService {
         department.setName(request.name().trim());
         department.setStatus(EntityStatus.ENABLED.getCode());
         departmentMapper.insert(department);
+        log.info("Department created: id={}, tenantId={}, code={}, name={}, by={}",
+                department.getId(), department.getTenantId(), department.getCode(), department.getName(), operator.username());
 
         return toResponse(department);
     }
@@ -113,6 +117,8 @@ public class DepartmentServiceImpl implements DepartmentService {
         }
 
         departmentMapper.updateById(department);
+        log.info("Department updated: id={}, tenantId={}, code={}, status={}, by={}",
+                department.getId(), department.getTenantId(), department.getCode(), department.getStatus(), operator.username());
         return toResponse(requireDepartment(id));
     }
 

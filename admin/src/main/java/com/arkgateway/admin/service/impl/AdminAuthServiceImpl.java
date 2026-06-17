@@ -14,6 +14,7 @@ import com.arkgateway.admin.security.JwtTokenProvider.TokenIssueResult;
 import com.arkgateway.admin.service.AdminAuthService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -21,6 +22,7 @@ import org.springframework.stereotype.Service;
 import java.time.Duration;
 import java.time.LocalDateTime;
 
+@Slf4j
 @Service
 public class AdminAuthServiceImpl implements AdminAuthService {
 
@@ -73,6 +75,8 @@ public class AdminAuthServiceImpl implements AdminAuthService {
         updateWrapper.eq(AdminUser::getId, adminUser.getId());
         updateWrapper.set(AdminUser::getLastLoginAt, LocalDateTime.now());
         adminUserMapper.update(updateWrapper);
+        log.info("Admin login: userId={}, username={}, role={}, tenantId={}",
+                adminUser.getId(), adminUser.getUsername(), adminUser.getRole(), adminUser.getTenantId());
         return new LoginResponse(
                 tokenIssueResult.token(),
                 adminUser.getId(),

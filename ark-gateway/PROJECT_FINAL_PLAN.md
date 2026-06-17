@@ -182,7 +182,52 @@ POST /v1/chat/completions
 - Kafka offset 在批量刷新成功后提交（at-least-once），失败事件进入重试或死信队列。
 - Disruptor 作为第二阶段的升级路径（压测后发现 GC 或吞吐瓶颈时引入）。
 
-#### 3.1.6 审计与可观测性
+#### 3.1.6 上游缓存感知计费 (Cache-Aware Billing)
+
+主流上游供应商（OpenAI、Anthropic、DeepSeek）在 SSE 响应最后一个 `usage` chunk 中返回缓存命中信息。由于 Cache Hit / Cache Miss / Cache Write 的推理资源消耗不同，上游供应商会差异化收费。为保证内部结算精准对账，Gateway 和 Billing Engine 必须感知这些字段。
+
+**上游厂商响应字段：**
+
+| 供应商 | Cache Hit Token | Cache Miss/Write Token |
+|---|---|---|
+| OpenAI | `usage.prompt_tokens_details.cached_tokens` | `prompt_tokens` 扣除命中部分 |
+| Anthropic | `usage.cache_read_input_tokens` | `usage.cache_creation_input_tokens` |
+| DeepSeek | `usage.prompt_cache_hit_tokens` | `usage.prompt_cache_miss_tokens` |
+
+要求：
+
+- Gateway SSE Proxy 在流结束后的 `[DONE]` 前最后一个 chunk 中解析 `usage` 对象，提取缓存命中/未命中/缓存写入 token 数。
+- Gateway 生成的 `BillingEvent` 携带：
+  - `promptCacheHitTokens`：上游缓存命中的 prompt token 数
+  - `promptCacheMissTokens`：未命中缓存的 prompt token 数
+  - `promptCacheWriteTokens`：新写入上游缓存的 prompt token 数
+  - 原有 `promptTokens` 保留，为三者之和的总计
+  - **`costUnits` 填 0**——Gateway 是数据面，不应感知定价策略。Billing Engine 读取 `model_price` 后按三档单价分别计算费用
+- `model_price` 表扩展三档 prompt 单价：
+  - `prompt_price_per_1m`：基准价（Cache Miss，即最初定义的单格）
+  - `prompt_price_cache_hit_per_1m`：缓存命中的 prompt token 单价（通常更低或为 0）
+  - `prompt_price_cache_write_per_1m`：缓存写入的 prompt token 单价（通常高于 miss）
+- `billing_ledger` 表对应的三个缓存维度字段：`prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`、`prompt_cache_write_tokens`
+- Billing Engine 扣费时按三档 prompt token 分别乘以对应单价后求和：
+  ```
+  costUnits =
+    (promptCacheHitTokens  × price_cache_hit  / 1M) +
+    (promptCacheMissTokens × price_base        / 1M) +
+    (promptCacheWriteTokens× price_cache_write / 1M) +
+    (completionTokens      × completion_price  / 1M)
+  ```
+
+**核心设计原则：Gateway 如实记录用量，Billing Engine 负责定价算费。**
+
+Gateway 不读 `model_price`（热路径多一次 Redis IO），不算 `costUnits`（职责膨胀），只负责将上游返回的原始 token 用量忠实上报到 Kafka。定价策略变更时，Billing Engine 异步拉取最新 `model_price` 缓存后自然生效，无需通知 Gateway。
+
+**企业运营价值：**
+
+1. **成本透传更精准**：上游差异化收费 → 内部结算同步差异化，财务对账不扭曲。
+2. **引导用户行为**：可将缓存命中 token 内部定价为 0，激励团队设计可缓存的 prompt 结构（长 system prompt + 固定前缀），减少整体 token 开销。
+3. **缓存命中率分析**：`billing_ledger` 中独立记录各维度缓存 token，支持 BI Agent 按部门/用户查询缓存命中率，定向做 prompt 工程优化。
+
+#### 3.1.7 审计与可观测性
 
 每一次调用都应有可追踪记录。
 
@@ -429,7 +474,7 @@ class WindowAccumulator {
 **关键设计：**
 
 - Gateway 不直接做复杂扣费。
-- Gateway 发出的 `BillingEvent` 携带 `api_key_id`、`tenant_id`、`user_id`、`billing_scope`；Billing Engine 根据 `billing_scope` 确定扣费目标：
+- Gateway 发出的 `BillingEvent` 携带 `api_key_id`、`tenant_id`、`user_id`、`billing_scope`，以及三类 prompt 缓存 token 用量（`promptCacheHitTokens`、`promptCacheMissTokens`、`promptCacheWriteTokens`）。`costUnits` 填 0，由 Billing Engine 读取 `model_price` 后计算实际费用——Gateway 只负责如实上报原始用量，不感知定价策略。
   - `TENANT` → 扣减 `balance:tenant:{tenantId}`，`billing_ledger.balance_entity_type = TENANT`，`balance_entity_id = tenantId`
   - `USER`   → 扣减 `balance:user:{userId}`，`billing_ledger.balance_entity_type = USER`，`balance_entity_id = userId`
 - Billing Engine 按 `(tenantId, apiKeyId, model, channelId, dateHour)` 聚合，大幅减少 Redis 往返和网络 IO。聚合键不区分 `billing_scope`——同一 Key 的所有事件必然路由到同一余额池。
@@ -459,10 +504,11 @@ class WindowAccumulator {
 - `balances`：余额快照，支持 `TENANT`、`USER`、`API_KEY`（预留）三种实体类型，以 `(entity_type, entity_id)` 唯一标识一个余额账户。
 - `channels`：上游渠道，如百炼、OpenAI、DeepSeek。
 - `model_mappings`：对外模型名到上游模型名的映射。
+- `model_prices`：内部结算单价，按模型区分 prompt cache miss / cache hit / cache write 三档及 completion 单价。
 - `request_logs`：请求审计日志。
 - `failover_events`：熔断降级事件。
 - `billing_events`：计费事件归档。
-- `billing_ledgers`：扣费流水。
+- `billing_ledgers`：扣费流水，记录 `prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`、`prompt_cache_write_tokens`、`completion_tokens` 四维 token 用量。
 
 ### 5.2 Key 存储原则
 
@@ -484,19 +530,36 @@ balance:tenant:{tenantId}          -> balance units (tenant pool)
 balance:user:{userId}              -> balance units (user pool)
 circuit:channel:{channelId}        -> optional shared circuit state
 config:version                     -> global config version
+config:channel:{channelId}         -> ChannelConfigSnapshot JSON
+config:model:mappings:{modelName}  -> active ModelMapping snapshot JSON
+config:model:price:{modelName}     -> ModelPrice snapshot JSON
 ```
 
 熔断状态第一阶段可以只放 Gateway 进程内存；多副本一致性不是第一阶段强需求。后续如需跨节点共享，可将状态摘要写入 Redis。
 
 ### 5.4 内部结算与财务级定价策略 (Internal Transfer Pricing)
 
-本系统摒弃传统开源网关模糊的“虚拟倍率”计费，采用以十万分之一法币（Micro-currency）为基准的绝对值定价模型。平台超管通过 Java Control Admin 独立维护各模型（按 Prompt / Completion）的单价策略。
+本系统摒弃传统开源网关模糊的”虚拟倍率”计费，采用以十万分之一法币（Micro-currency）为基准的绝对值定价模型。平台超管通过 Java Control Admin 独立维护各模型的单价策略。
 
-此架构赋予了企业极大的管控弹性，支持三种核心运营模式：
+**定价维度：**
 
-- 上游成本透传 (Cost Passthrough)：超管随上游供应商（如百炼）调价而同步更新，实现财务精准对账。
+每个模型支持四个独立单价：
+
+| 单价字段 | 含义 | 示例（gpt-4） |
+|---|---|---|
+| `prompt_price_per_1m` | Cache Miss 基准价（最初定义的 prompt 单价） | 4,000,000 (¥40/1M tokens) |
+| `prompt_price_cache_hit_per_1m` | 上游缓存命中的 prompt token 单价 | 2,000,000 (¥20/1M tokens，减半) |
+| `prompt_price_cache_write_per_1m` | 新写入上游缓存的 prompt token 单价 | 5,000,000 (¥50/1M tokens) |
+| `completion_price_per_1m` | Completion token 单价（不变） | 12,000,000 (¥120/1M tokens) |
+
+**定价模型**：`costUnits = (hitTokens × hitPrice + missTokens × basePrice + writeTokens × writePrice + completionTokens × completionPrice) / 1,000,000`
+
+**此架构赋予了企业极大的管控弹性，支持四种核心运营模式：**
+
+- 上游成本透传 (Cost Passthrough)：超管随上游供应商（如百炼）调价而同步更新所有四档价格，实现财务精准对账。
 - 恒定内部结算价 (Fixed Internal Pricing)：屏蔽外部价格战干扰，向各业务线提供稳定的内部算力结算价，保障部门预算的稳定性。
 - 价格杠杆与算力补贴 (Subsidies & Promotions)：通过将自研模型定价为 0，或提高昂贵外采模型的单价，利用价格杠杆引导企业内部的流量走向。
+- 缓存优化激励 (Cache Incentive)：将 `prompt_price_cache_hit_per_1m` 设为 0 或远低于基准价，激励各部门优化 prompt 缓存策略，降低整体 token 成本。
 
 ---
 

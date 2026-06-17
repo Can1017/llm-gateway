@@ -34,8 +34,15 @@ management:
     health:
       show-details: when_authorized
 
+logging:
+  level:
+    com.arkgateway.admin: ${ADMIN_LOG_LEVEL:INFO}
+    com.arkgateway.admin.mapper: ${SQL_LOG_LEVEL:INFO}
+
 ark:
   admin:
     jwt:
       secret: ${ADMIN_JWT_SECRET:ark-gateway-admin-jwt-secret-change-me-in-production}
       expiration-seconds: ${ADMIN_JWT_EXPIRATION_SECONDS:86400}
+    crypto:
+      upstream-key-base64: ${UPSTREAM_KEY_AES_KEY_BASE64:}

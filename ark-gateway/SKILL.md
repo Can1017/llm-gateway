@@ -102,16 +102,23 @@ quota:apikey:{apiKeyId}:daily_req
 quota:apikey:{apiKeyId}:daily_tok
 balance:tenant:{tenantId}
 balance:user:{userId}
+config:version
+config:channel:{channelId}
+config:model:mappings:{gatewayModelName}
+config:model:price:{modelName}
 ```
 
 ## Async Billing
 
-- Gateway emits `BillingEvent` **after stream ends** (success or terminal failure with usage). Event carries `billingScope` + `userId` alongside `apiKeyId`.
+- Gateway emits `BillingEvent` **after stream ends** (success or terminal failure with usage). Event carries `billingScope` + `userId` + `promptCacheHitTokens` / `promptCacheMissTokens` / `promptCacheWriteTokens` alongside `apiKeyId`.
+  - Gateway sets `costUnits = 0` — it never calculates cost. It only reports raw token counts.
+  - Billing Engine reads `model_price` (four-tier: cache-hit / cache-miss / cache-write / completion) and computes `costUnits`.
 - Billing Engine resolves the deduction target from `billingScope`:
   - `TENANT` → deduct `balance:tenant:{tenantId}`
   - `USER`   → deduct `balance:user:{userId}`
 - Produce to Kafka; never sync-deduct balance in SSE loop.
 - Billing Engine: Kafka → ConcurrentHashMap aggregate (double buffer swap) → batch Redis Lua deduct → batch ledger write.
+- `billing_ledger` stores all four token dimensions (`prompt_cache_hit_tokens`, `prompt_cache_miss_tokens`, `prompt_cache_write_tokens`, `completion_tokens`) for cache-hit-rate analytics.
 - Events must be idempotent (`eventId` / `requestId`).
 
 ## Code Placement

@@ -17,6 +17,7 @@ import com.arkgateway.admin.security.AdminSessionService;
 import com.arkgateway.admin.service.AdminUserService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -25,6 +26,7 @@ import org.springframework.util.StringUtils;
 import java.util.List;
 import java.util.Objects;
 
+@Slf4j
 @Service
 public class AdminUserServiceImpl implements AdminUserService {
 
@@ -56,6 +58,8 @@ public class AdminUserServiceImpl implements AdminUserService {
         adminUser.setTenantId(request.tenantId());
         adminUser.setStatus(EntityStatus.ENABLED.getCode());
         adminUserMapper.insert(adminUser);
+        log.info("Admin user created: id={}, username={}, role={}, tenantId={}, by={}",
+                adminUser.getId(), adminUser.getUsername(), adminUser.getRole(), adminUser.getTenantId(), operator.username());
 
         return toResponse(adminUser);
     }
@@ -118,6 +122,8 @@ public class AdminUserServiceImpl implements AdminUserService {
         }
 
         adminUserMapper.updateById(adminUser);
+        log.info("Admin user updated: id={}, role={}, tenantId={}, status={}, by={}",
+                adminUser.getId(), adminUser.getRole(), adminUser.getTenantId(), adminUser.getStatus(), operator.username());
         return toResponse(requireAdminUser(id));
     }
 
@@ -142,6 +148,8 @@ public class AdminUserServiceImpl implements AdminUserService {
         update.setStatus(EntityStatus.DISABLED.getCode());
         adminUserMapper.updateById(update);
         adminSessionService.revokeSession(adminUser.getId());
+        log.info("Admin user disabled: id={}, username={}, by={}",
+                adminUser.getId(), adminUser.getUsername(), operator.username());
     }
 
     private void validateCreateRequest(CreateAdminUserRequest request) {

@@ -16,6 +16,7 @@ import com.arkgateway.admin.mapper.InternalUserMapper;
 import com.arkgateway.admin.mapper.TenantMapper;
 import com.arkgateway.admin.service.BalanceService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -23,6 +24,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Objects;
 
+@Slf4j
 @Service
 public class BalanceServiceImpl implements BalanceService {
 
@@ -46,12 +48,14 @@ public class BalanceServiceImpl implements BalanceService {
 
     @Override
     public void initTenantBalance(Long tenantId) {
-        getOrCreateBalance(BalanceEntityType.TENANT, tenantId);
+        Balance balance = getOrCreateBalance(BalanceEntityType.TENANT, tenantId);
+        log.debug("Tenant balance initialized: tenantId={}, balanceUnits={}", tenantId, balance.getBalanceUnits());
     }
 
     @Override
     public void initUserBalance(Long userId) {
-        getOrCreateBalance(BalanceEntityType.USER, userId);
+        Balance balance = getOrCreateBalance(BalanceEntityType.USER, userId);
+        log.debug("User balance initialized: userId={}, balanceUnits={}", userId, balance.getBalanceUnits());
     }
 
     @Override
@@ -70,6 +74,8 @@ public class BalanceServiceImpl implements BalanceService {
         balance.setBalanceUnits(balance.getBalanceUnits() + request.amountUnits());
         balanceMapper.updateById(balance);
         syncRedisSnapshot(balance);
+        log.info("Tenant balance topped up: tenantId={}, amount={}, after={}, by={}",
+                tenantId, request.amountUnits(), balance.getBalanceUnits(), operator.username());
         return toResponse(requireBalance(BalanceEntityType.TENANT, tenantId));
     }
 
@@ -89,6 +95,8 @@ public class BalanceServiceImpl implements BalanceService {
         balance.setBalanceUnits(balance.getBalanceUnits() + request.amountUnits());
         balanceMapper.updateById(balance);
         syncRedisSnapshot(balance);
+        log.info("User balance topped up: userId={}, amount={}, after={}, by={}",
+                userId, request.amountUnits(), balance.getBalanceUnits(), operator.username());
         return toResponse(requireBalance(BalanceEntityType.USER, userId));
     }
 

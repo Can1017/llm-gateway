@@ -11,6 +11,7 @@ import com.arkgateway.admin.mapper.AdminUserMapper;
 import com.arkgateway.admin.security.JwtTokenProvider.ParsedAdminToken;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.method.HandlerMethod;
@@ -20,6 +21,7 @@ import java.util.Arrays;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+@Slf4j
 @Component
 public class AdminAuthInterceptor implements HandlerInterceptor {
 
@@ -63,6 +65,8 @@ public class AdminAuthInterceptor implements HandlerInterceptor {
         );
         AdminUserContextHolder.set(context);
         assertRoleAllowed(handlerMethod, context);
+        log.debug("Auth OK: userId={}, username={}, role={}, path={}",
+                context.adminUserId(), context.username(), context.role(), request.getRequestURI());
         return true;
     }
 

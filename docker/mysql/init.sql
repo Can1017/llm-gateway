@@ -172,7 +172,6 @@ CREATE TABLE IF NOT EXISTS `channel` (
   `name` VARCHAR(128) NOT NULL COMMENT 'Channel display name',
   `provider` VARCHAR(32) NOT NULL COMMENT 'openai, bailian, deepseek, azure, self_hosted',
   `base_url` VARCHAR(512) NOT NULL COMMENT 'OpenAI-compatible base URL',
-  `upstream_key_encrypted` TEXT NOT NULL COMMENT 'Encrypted upstream API key; never expose to clients',
   `weight` INT NOT NULL DEFAULT 10 COMMENT 'Weighted routing weight',
   `priority` INT NOT NULL DEFAULT 1 COMMENT 'Lower value means primary channel',
   `first_chunk_timeout_ms` INT NOT NULL DEFAULT 3000 COMMENT 'SSE first chunk timeout before failover',
@@ -189,7 +188,28 @@ CREATE TABLE IF NOT EXISTS `channel` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Upstream LLM provider channel';
 
 -- ----------------------------------------------------------
--- 9. Model mapping: gateway model -> upstream model / channel
+-- 9. Upstream provider API keys
+-- ----------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `channel_api_key` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `channel_id` BIGINT NOT NULL COMMENT 'Channel id',
+  `name` VARCHAR(128) NOT NULL COMMENT 'Key alias / purpose',
+  `upstream_key_encrypted` TEXT NOT NULL COMMENT 'AES-256-GCM encrypted upstream API key',
+  `key_hash` CHAR(64) DEFAULT NULL COMMENT 'SHA-256 of plaintext key for idempotent dedup',
+  `key_prefix` VARCHAR(32) DEFAULT NULL COMMENT 'Safe display prefix only',
+  `status` TINYINT NOT NULL DEFAULT 1 COMMENT '1-enabled, 2-disabled, 3-revoked, 4-expired',
+  `expires_at` DATETIME(3) DEFAULT NULL COMMENT 'Supplier-side key expiry',
+  `last_used_at` DATETIME(3) DEFAULT NULL,
+  `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (`id`),
+  KEY `idx_channel_api_key_channel` (`channel_id`, `status`),
+  KEY `idx_channel_api_key_hash` (`key_hash`),
+  CONSTRAINT `fk_channel_api_key_channel` FOREIGN KEY (`channel_id`) REFERENCES `channel` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Upstream provider API keys managed per channel';
+
+-- ----------------------------------------------------------
+-- 10. Model mapping: gateway model -> upstream model / channel
 -- ----------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `model_mapping` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
@@ -211,7 +231,7 @@ CREATE TABLE IF NOT EXISTS `model_mapping` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Model routing mapping from Gateway model to upstream model';
 
 -- ----------------------------------------------------------
--- 10. Model pricing
+-- 11. Model pricing
 -- Unit: 1 / 100000 CNY per 1M tokens.
 -- ----------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `model_price` (
@@ -229,7 +249,7 @@ CREATE TABLE IF NOT EXISTS `model_price` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Internal transfer pricing by Gateway model';
 
 -- ----------------------------------------------------------
--- 11. Request audit logs
+-- 12. Request audit logs
 -- ----------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `request_log` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
@@ -260,7 +280,7 @@ CREATE TABLE IF NOT EXISTS `request_log` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Per request audit log for Gateway calls';
 
 -- ----------------------------------------------------------
--- 12. Failover events
+-- 13. Failover events
 -- ----------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `failover_event` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
@@ -285,7 +305,7 @@ CREATE TABLE IF NOT EXISTS `failover_event` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='SSE first-chunk failover audit event';
 
 -- ----------------------------------------------------------
--- 13. Billing event archive / idempotency record
+-- 14. Billing event archive / idempotency record
 -- Gateway emits BillingEvent to Kafka; Billing Engine can archive status here.
 -- ----------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `billing_event` (
@@ -315,7 +335,7 @@ CREATE TABLE IF NOT EXISTS `billing_event` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='BillingEvent archive and idempotency table';
 
 -- ----------------------------------------------------------
--- 14. Billing ledger
+-- 15. Billing ledger
 -- Supports request-level and future aggregate-level ledger records.
 -- ----------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `billing_ledger` (
@@ -347,11 +367,11 @@ CREATE TABLE IF NOT EXISTS `billing_ledger` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Billing deduction ledger';
 
 -- ----------------------------------------------------------
--- 15. Configuration version for future Redis Pub/Sub cache invalidation
+-- 16. Configuration version for future Redis Pub/Sub cache invalidation
 -- ----------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `config_version` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
-  `config_type` VARCHAR(64) NOT NULL COMMENT 'API_KEY, CHANNEL, MODEL_MAPPING, RATE_LIMIT',
+  `config_type` VARCHAR(64) NOT NULL COMMENT 'API_KEY, CHANNEL, MODEL_MAPPING, MODEL_PRICE, RATE_LIMIT',
   `version` BIGINT NOT NULL DEFAULT 1,
   `last_event` VARCHAR(64) DEFAULT NULL COMMENT 'APIKEY_UPDATED, APIKEY_DISABLED, CHANNEL_WEIGHT_UPDATED',
   `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
@@ -441,23 +461,34 @@ ON DUPLICATE KEY UPDATE
   `currency` = VALUES(`currency`);
 
 INSERT INTO `channel` (
-  `id`, `name`, `provider`, `base_url`, `upstream_key_encrypted`, `weight`, `priority`,
+  `id`, `name`, `provider`, `base_url`, `weight`, `priority`,
   `first_chunk_timeout_ms`, `connect_timeout_ms`, `read_timeout_ms`, `health_check_path`, `status`
 )
 VALUES
-  (1, '阿里百炼主渠道', 'bailian', 'https://dashscope.aliyuncs.com/compatible-mode/v1', 'ENCRYPTED_DUMMY_BAILIAN_KEY', 10, 1, 3000, 5000, 600000, '/models', 1),
-  (2, 'DeepSeek 备用渠道', 'deepseek', 'https://api.deepseek.com', 'ENCRYPTED_DUMMY_DEEPSEEK_KEY', 10, 2, 3000, 5000, 600000, '/models', 1)
+  (1, '阿里百炼主渠道', 'bailian', 'https://dashscope.aliyuncs.com/compatible-mode/v1', 10, 1, 3000, 5000, 600000, '/models', 1),
+  (2, 'DeepSeek 备用渠道', 'deepseek', 'https://api.deepseek.com', 10, 2, 3000, 5000, 600000, '/models', 1)
 ON DUPLICATE KEY UPDATE
   `name` = VALUES(`name`),
   `provider` = VALUES(`provider`),
   `base_url` = VALUES(`base_url`),
-  `upstream_key_encrypted` = VALUES(`upstream_key_encrypted`),
   `weight` = VALUES(`weight`),
   `priority` = VALUES(`priority`),
   `first_chunk_timeout_ms` = VALUES(`first_chunk_timeout_ms`),
   `connect_timeout_ms` = VALUES(`connect_timeout_ms`),
   `read_timeout_ms` = VALUES(`read_timeout_ms`),
   `health_check_path` = VALUES(`health_check_path`),
+  `status` = VALUES(`status`);
+
+INSERT INTO `channel_api_key` (`id`, `channel_id`, `name`, `upstream_key_encrypted`, `key_hash`, `key_prefix`, `status`)
+VALUES
+  (1, 1, '阿里百炼默认 Key', 'ENCRYPTED_DUMMY_BAILIAN_KEY', NULL, 'dummy...', 1),
+  (2, 2, 'DeepSeek 默认 Key', 'ENCRYPTED_DUMMY_DEEPSEEK_KEY', NULL, 'dummy...', 1)
+ON DUPLICATE KEY UPDATE
+  `channel_id` = VALUES(`channel_id`),
+  `name` = VALUES(`name`),
+  `upstream_key_encrypted` = VALUES(`upstream_key_encrypted`),
+  `key_hash` = VALUES(`key_hash`),
+  `key_prefix` = VALUES(`key_prefix`),
   `status` = VALUES(`status`);
 
 INSERT INTO `model_mapping` (`id`, `tenant_id`, `gateway_model_name`, `channel_id`, `upstream_model_name`, `weight`, `canary_percent`, `status`)

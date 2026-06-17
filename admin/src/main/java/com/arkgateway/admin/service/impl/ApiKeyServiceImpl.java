@@ -23,6 +23,7 @@ import com.arkgateway.admin.mapper.InternalUserMapper;
 import com.arkgateway.admin.mapper.TenantMapper;
 import com.arkgateway.admin.service.ApiKeyService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -34,6 +35,7 @@ import java.security.SecureRandom;
 import java.util.HexFormat;
 import java.util.Objects;
 
+@Slf4j
 @Service
 public class ApiKeyServiceImpl implements ApiKeyService {
 
@@ -112,6 +114,8 @@ public class ApiKeyServiceImpl implements ApiKeyService {
         apiKeyRateLimitMapper.insert(rateLimit);
 
         apiKeyAuthCacheService.cacheEnabledKey(apiKey, rateLimit);
+        log.info("Gateway API key created: id={}, tenantId={}, prefix={}, billingScope={}, userId={}, by={}",
+                apiKey.getId(), tenantId, keyPrefix, billingScope, apiKey.getUserId(), operator.username());
 
         return new CreateApiKeyResult(toResponse(apiKey), plaintextKey);
     }
@@ -139,6 +143,8 @@ public class ApiKeyServiceImpl implements ApiKeyService {
         apiKeyMapper.updateById(update);
 
         apiKeyAuthCacheService.evict(apiKey.getKeyHash());
+        log.info("Gateway API key disabled: id={}, tenantId={}, prefix={}, by={}",
+                apiKey.getId(), apiKey.getTenantId(), apiKey.getKeyPrefix(), operator.username());
     }
 
     @Override
@@ -165,6 +171,8 @@ public class ApiKeyServiceImpl implements ApiKeyService {
         apiKeyRateLimitMapper.updateById(rateLimit);
 
         apiKeyAuthCacheService.cacheEnabledKey(apiKey, rateLimit);
+        log.info("Gateway API key rate limit updated: apiKeyId={}, rpm={}, tpm={}, dailyReq={}, dailyToken={}, by={}",
+                id, request.rpmLimit(), request.tpmLimit(), request.dailyReqLimit(), request.dailyTokenLimit(), operator.username());
 
         return toRateLimitResponse(requireRateLimit(id));
     }
