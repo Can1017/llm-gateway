@@ -1,6 +1,7 @@
 package com.arkgateway.admin.dto.user;
 
 public record InternalUserQuery(
+        Long tenantId,
         Long departmentId,
         String keyword,
         Integer status,

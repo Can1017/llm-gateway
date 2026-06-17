@@ -46,12 +46,13 @@ public class InternalUserController {
 
     @GetMapping
     public ApiResponse<PageResult<InternalUserResponse>> list(
+            @RequestParam(required = false) Long tenantId,
             @RequestParam(required = false) Long departmentId,
             @RequestParam(required = false) String keyword,
             @RequestParam(required = false) Integer status,
             @RequestParam(defaultValue = "1") long pageNo,
             @RequestParam(defaultValue = "20") long pageSize) {
-        InternalUserQuery query = new InternalUserQuery(departmentId, keyword, status, pageNo, pageSize);
+        InternalUserQuery query = new InternalUserQuery(tenantId, departmentId, keyword, status, pageNo, pageSize);
         return ApiResponse.ok(internalUserService.list(query, adminAuthService.requireCurrentAdmin()));
     }
 

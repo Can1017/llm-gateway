@@ -288,11 +288,15 @@ Async Billing Event
 api_key_id
 tenant_id
 department_id
+user_id
+billing_scope
 status
 rate_limit_policy
 balance_policy
 allowed_models
 ```
+
+`billing_scope` 决定扣费目标（`TENANT` 或 `USER`），`user_id` 在 USER 级计费时指向 `balance:user:{userId}` 的扣费实体。
 
 #### RateLimiter Filter
 
@@ -304,8 +308,11 @@ allowed_models
 
 #### Balance Precheck Filter
 
-- 从 Redis 读取余额快照。
-- 余额小于等于 0 直接拒绝。
+- 根据 `ApiKeyContext.billing_scope` 决定读取哪个余额 Redis Key：
+  - `TENANT` → `balance:tenant:{tenantId}`
+  - `USER`   → `balance:user:{userId}`
+- 从 Redis 读取对应余额快照。
+- 余额小于等于 0 直接拒绝（返回 `402`）。
 - 不在热路径同步访问 MySQL。
 
 #### Channel Router
@@ -422,7 +429,10 @@ class WindowAccumulator {
 **关键设计：**
 
 - Gateway 不直接做复杂扣费。
-- Billing Engine 按 `(tenantId, apiKeyId, model, channelId, dateHour)` 聚合，大幅减少 Redis 往返和网络 IO。
+- Gateway 发出的 `BillingEvent` 携带 `api_key_id`、`tenant_id`、`user_id`、`billing_scope`；Billing Engine 根据 `billing_scope` 确定扣费目标：
+  - `TENANT` → 扣减 `balance:tenant:{tenantId}`，`billing_ledger.balance_entity_type = TENANT`，`balance_entity_id = tenantId`
+  - `USER`   → 扣减 `balance:user:{userId}`，`billing_ledger.balance_entity_type = USER`，`balance_entity_id = userId`
+- Billing Engine 按 `(tenantId, apiKeyId, model, channelId, dateHour)` 聚合，大幅减少 Redis 往返和网络 IO。聚合键不区分 `billing_scope`——同一 Key 的所有事件必然路由到同一余额池。
 - 批量 Redis Lua 扣费：一条 Lua 脚本处理一个批次的余额操作，保证原子性。
 - MySQL 批量 INSERT 账单流水：一个 batch 写入多条 ledger 记录。
 - Kafka offset 在批量刷新 **成功后** 提交（at-least-once），确保进程崩溃时未计费事件可重放。
@@ -444,9 +454,9 @@ class WindowAccumulator {
 - `tenants`：企业租户或组织。
 - `departments`：部门，可选。
 - `users`：员工或内部系统账号。
-- `api_keys`：Gateway 分配的内部 Key。
+- `api_keys`：Gateway 分配的内部 Key，包含 `billing_scope` 字段（`TENANT` 或 `USER`），决定扣费时走租户余额池还是用户余额池。
 - `api_key_rate_limits`：Key 级 RPM / TPM / 日额度策略。
-- `balances`：租户或 Key 的余额。
+- `balances`：余额快照，支持 `TENANT`、`USER`、`API_KEY`（预留）三种实体类型，以 `(entity_type, entity_id)` 唯一标识一个余额账户。
 - `channels`：上游渠道，如百炼、OpenAI、DeepSeek。
 - `model_mappings`：对外模型名到上游模型名的映射。
 - `request_logs`：请求审计日志。
@@ -470,7 +480,8 @@ quota:apikey:{apiKeyId}:daily_req  -> daily request quota
 quota:apikey:{apiKeyId}:daily_tok  -> daily token quota
 rate:apikey:{apiKeyId}:rpm         -> token bucket hash
 rate:apikey:{apiKeyId}:tpm         -> token bucket hash
-balance:tenant:{tenantId}          -> balance units
+balance:tenant:{tenantId}          -> balance units (tenant pool)
+balance:user:{userId}              -> balance units (user pool)
 circuit:channel:{channelId}        -> optional shared circuit state
 config:version                     -> global config version
 ```

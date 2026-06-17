@@ -12,7 +12,7 @@ description: >-
 
 ## Source of Truth
 
-Before non-trivial changes, read [PROJECT_FINAL_PLAN.md](../../PROJECT_FINAL_PLAN.md).
+Before non-trivial changes, read [PROJECT_FINAL_PLAN.md](PROJECT_FINAL_PLAN.md).
 
 - **Authoritative**: `PROJECT_FINAL_PLAN.md`
 - **Historical / draft**: `PROJECT_DESIGN.md`
@@ -101,11 +101,15 @@ rate:apikey:{apiKeyId}:tpm
 quota:apikey:{apiKeyId}:daily_req
 quota:apikey:{apiKeyId}:daily_tok
 balance:tenant:{tenantId}
+balance:user:{userId}
 ```
 
 ## Async Billing
 
-- Gateway emits `BillingEvent` **after stream ends** (success or terminal failure with usage).
+- Gateway emits `BillingEvent` **after stream ends** (success or terminal failure with usage). Event carries `billingScope` + `userId` alongside `apiKeyId`.
+- Billing Engine resolves the deduction target from `billingScope`:
+  - `TENANT` → deduct `balance:tenant:{tenantId}`
+  - `USER`   → deduct `balance:user:{userId}`
 - Produce to Kafka; never sync-deduct balance in SSE loop.
 - Billing Engine: Kafka → ConcurrentHashMap aggregate (double buffer swap) → batch Redis Lua deduct → batch ledger write.
 - Events must be idempotent (`eventId` / `requestId`).
@@ -215,7 +219,7 @@ If only MVP files compile in this repo, build the touched packages explicitly.
 
 ## When Unsure
 
-1. Re-read [PROJECT_FINAL_PLAN.md](../../PROJECT_FINAL_PLAN.md) §6 (关键技术决策).
+1. Re-read [PROJECT_FINAL_PLAN.md](PROJECT_FINAL_PLAN.md) §6 (关键技术决策).
 2. Prefer **fail closed** on auth/rate limit/balance.
 3. Prefer **fast failover** over **slow retry** on first-chunk timeout.
 4. Ask user before expanding Alpha scope (ClickHouse, K8s, full protocol parity).

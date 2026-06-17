@@ -30,4 +30,8 @@ public class AdminSessionService {
         String activeTokenId = stringRedisTemplate.opsForValue().get(RedisKeyConstants.adminSession(adminUserId));
         return tokenId != null && tokenId.equals(activeTokenId);
     }
+
+    public void revokeSession(Long adminUserId) {
+        stringRedisTemplate.delete(RedisKeyConstants.adminSession(adminUserId));
+    }
 }

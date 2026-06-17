@@ -7,6 +7,7 @@ public record ApiKeyResponse(
         Long tenantId,
         Long departmentId,
         Long userId,
+        String billingScope,
         String name,
         String keyPrefix,
         Integer status,

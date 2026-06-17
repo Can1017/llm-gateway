@@ -66,6 +66,8 @@ Table: `failover_events`
   "eventId": "uuid",
   "tenantId": 1,
   "apiKeyId": 2,
+  "userId": 5,
+  "billingScope": "USER",
   "channelId": 1,
   "model": "deepseek-chat",
   "promptTokens": 128,

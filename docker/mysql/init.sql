@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS `api_key` (
   `tenant_id` BIGINT NOT NULL COMMENT 'Tenant id',
   `department_id` BIGINT DEFAULT NULL COMMENT 'Department id for attribution',
   `user_id` BIGINT DEFAULT NULL COMMENT 'Employee / application owner',
+  `billing_scope` VARCHAR(16) NOT NULL DEFAULT 'TENANT' COMMENT 'TENANT or USER; decides which balance pool to deduct from',
   `name` VARCHAR(128) NOT NULL COMMENT 'Key purpose',
   `key_prefix` VARCHAR(32) NOT NULL COMMENT 'Safe display prefix only',
   `key_hash` CHAR(64) NOT NULL COMMENT 'SHA-256 hex of Gateway API key; plaintext is never stored',
@@ -152,7 +153,7 @@ CREATE TABLE IF NOT EXISTS `api_key_rate_limit` (
 -- ----------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `balance` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
-  `entity_type` VARCHAR(16) NOT NULL COMMENT 'TENANT or API_KEY',
+  `entity_type` VARCHAR(16) NOT NULL COMMENT 'TENANT, USER, or API_KEY(optional sub-quota)',
   `entity_id` BIGINT NOT NULL COMMENT 'Tenant id or API key id',
   `balance_units` BIGINT NOT NULL DEFAULT 0 COMMENT 'Remaining micro-currency units',
   `frozen_units` BIGINT NOT NULL DEFAULT 0 COMMENT 'Reserved for future pre-hold / settlement',
@@ -406,13 +407,14 @@ ON DUPLICATE KEY UPDATE
 
 -- Plaintext test key: sk-test-123456
 -- SHA-256: 8b0c8b07ebf0592b2d69fa49e910242207bda0cc2c70d30b91d4e0e5a84e3153
-INSERT INTO `api_key` (`id`, `tenant_id`, `department_id`, `user_id`, `name`, `key_prefix`, `key_hash`, `allowed_models`, `status`)
+INSERT INTO `api_key` (`id`, `tenant_id`, `department_id`, `user_id`, `billing_scope`, `name`, `key_prefix`, `key_hash`, `allowed_models`, `status`)
 VALUES
-  (1, 1, 1, 1, '研发部联调 Key', 'sk-test...', '8b0c8b07ebf0592b2d69fa49e910242207bda0cc2c70d30b91d4e0e5a84e3153', JSON_ARRAY('gpt-4', 'deepseek-chat'), 1)
+  (1, 1, 1, 1, 'USER', '研发部联调 Key', 'sk-test...', '8b0c8b07ebf0592b2d69fa49e910242207bda0cc2c70d30b91d4e0e5a84e3153', JSON_ARRAY('gpt-4', 'deepseek-chat'), 1)
 ON DUPLICATE KEY UPDATE
   `tenant_id` = VALUES(`tenant_id`),
   `department_id` = VALUES(`department_id`),
   `user_id` = VALUES(`user_id`),
+  `billing_scope` = VALUES(`billing_scope`),
   `name` = VALUES(`name`),
   `key_prefix` = VALUES(`key_prefix`),
   `allowed_models` = VALUES(`allowed_models`),
@@ -432,7 +434,7 @@ ON DUPLICATE KEY UPDATE
 INSERT INTO `balance` (`id`, `entity_type`, `entity_id`, `balance_units`, `frozen_units`, `currency`)
 VALUES
   (1, 'TENANT', 1, 10000000, 0, 'CNY'),
-  (2, 'API_KEY', 1, 1000000, 0, 'CNY')
+  (2, 'USER', 1, 1000000, 0, 'CNY')
 ON DUPLICATE KEY UPDATE
   `balance_units` = VALUES(`balance_units`),
   `frozen_units` = VALUES(`frozen_units`),

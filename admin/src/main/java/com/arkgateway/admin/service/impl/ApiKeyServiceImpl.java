@@ -1,26 +1,320 @@
 package com.arkgateway.admin.service.impl;
 
 import com.arkgateway.admin.common.AdminUserContext;
+import com.arkgateway.admin.dto.apikey.ApiKeyRateLimitResponse;
 import com.arkgateway.admin.dto.apikey.ApiKeyResponse;
 import com.arkgateway.admin.dto.apikey.CreateApiKeyRequest;
 import com.arkgateway.admin.dto.apikey.CreateApiKeyResult;
+import com.arkgateway.admin.dto.apikey.UpdateApiKeyRateLimitRequest;
+import com.arkgateway.admin.entity.ApiKey;
+import com.arkgateway.admin.entity.ApiKeyRateLimit;
+import com.arkgateway.admin.entity.Department;
+import com.arkgateway.admin.entity.InternalUser;
+import com.arkgateway.admin.entity.Tenant;
+import com.arkgateway.admin.enums.AdminRole;
+import com.arkgateway.admin.enums.BillingScope;
+import com.arkgateway.admin.enums.EntityStatus;
+import com.arkgateway.admin.exception.AdminException;
+import com.arkgateway.admin.gateway.ApiKeyAuthCacheService;
+import com.arkgateway.admin.mapper.ApiKeyMapper;
+import com.arkgateway.admin.mapper.ApiKeyRateLimitMapper;
+import com.arkgateway.admin.mapper.DepartmentMapper;
+import com.arkgateway.admin.mapper.InternalUserMapper;
+import com.arkgateway.admin.mapper.TenantMapper;
 import com.arkgateway.admin.service.ApiKeyService;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.util.HexFormat;
+import java.util.Objects;
 
 @Service
 public class ApiKeyServiceImpl implements ApiKeyService {
+
+    private static final String KEY_PREFIX = "sk-";
+    private static final int SECRET_BYTE_LENGTH = 24;
+    private static final int DEFAULT_RPM_LIMIT = 60;
+    private static final int DEFAULT_TPM_LIMIT = 100_000;
+    private static final int UNLIMITED = -1;
+
+    private final SecureRandom secureRandom = new SecureRandom();
+    private final ApiKeyMapper apiKeyMapper;
+    private final ApiKeyRateLimitMapper apiKeyRateLimitMapper;
+    private final TenantMapper tenantMapper;
+    private final DepartmentMapper departmentMapper;
+    private final InternalUserMapper internalUserMapper;
+    private final ApiKeyAuthCacheService apiKeyAuthCacheService;
+
+    public ApiKeyServiceImpl(
+            ApiKeyMapper apiKeyMapper,
+            ApiKeyRateLimitMapper apiKeyRateLimitMapper,
+            TenantMapper tenantMapper,
+            DepartmentMapper departmentMapper,
+            InternalUserMapper internalUserMapper,
+            ApiKeyAuthCacheService apiKeyAuthCacheService) {
+        this.apiKeyMapper = apiKeyMapper;
+        this.apiKeyRateLimitMapper = apiKeyRateLimitMapper;
+        this.tenantMapper = tenantMapper;
+        this.departmentMapper = departmentMapper;
+        this.internalUserMapper = internalUserMapper;
+        this.apiKeyAuthCacheService = apiKeyAuthCacheService;
+    }
+
     @Override
+    @Transactional
     public CreateApiKeyResult createForTenant(Long tenantId, CreateApiKeyRequest request, AdminUserContext operator) {
-        return null;
+        assertCanAccessTenant(operator, tenantId);
+        requireEnabledTenant(tenantId);
+
+        BillingScope billingScope = request.billingScope() != null ? request.billingScope() : BillingScope.TENANT;
+        if (billingScope == BillingScope.USER && request.userId() == null) {
+            throw new AdminException(
+                    HttpStatus.BAD_REQUEST.value(),
+                    "user_id_required",
+                    "userId is required when billingScope is USER"
+            );
+        }
+
+        validateDepartmentBelongsToTenant(tenantId, request.departmentId());
+        if (request.userId() != null) {
+            validateUserBelongsToTenant(tenantId, request.userId());
+        }
+
+        String plaintextKey = generatePlaintextKey();
+        String keyHash = sha256Hex(plaintextKey);
+        String keyPrefix = buildKeyPrefix(plaintextKey);
+
+        ApiKey apiKey = new ApiKey();
+        apiKey.setTenantId(tenantId);
+        apiKey.setDepartmentId(request.departmentId());
+        apiKey.setUserId(request.userId());
+        apiKey.setBillingScope(billingScope.name());
+        apiKey.setName(request.name().trim());
+        apiKey.setKeyPrefix(keyPrefix);
+        apiKey.setKeyHash(keyHash);
+        apiKey.setStatus(EntityStatus.ENABLED.getCode());
+        apiKeyMapper.insert(apiKey);
+
+        ApiKeyRateLimit rateLimit = new ApiKeyRateLimit();
+        rateLimit.setApiKeyId(apiKey.getId());
+        rateLimit.setRpmLimit(DEFAULT_RPM_LIMIT);
+        rateLimit.setTpmLimit(DEFAULT_TPM_LIMIT);
+        rateLimit.setDailyReqLimit(UNLIMITED);
+        rateLimit.setDailyTokenLimit(UNLIMITED);
+        rateLimit.setConcurrentLimit(0);
+        rateLimit.setStatus(EntityStatus.ENABLED.getCode());
+        apiKeyRateLimitMapper.insert(rateLimit);
+
+        apiKeyAuthCacheService.cacheEnabledKey(apiKey, rateLimit);
+
+        return new CreateApiKeyResult(toResponse(apiKey), plaintextKey);
     }
 
     @Override
     public ApiKeyResponse getById(Long id, AdminUserContext operator) {
-        return null;
+        ApiKey apiKey = requireApiKey(id);
+        assertCanAccessTenant(operator, apiKey.getTenantId());
+        return toResponse(apiKey);
     }
 
     @Override
     public void disable(Long id, AdminUserContext operator) {
+        ApiKey apiKey = requireApiKey(id);
+        assertCanAccessTenant(operator, apiKey.getTenantId());
 
+        if (Objects.equals(apiKey.getStatus(), EntityStatus.DISABLED.getCode())) {
+            apiKeyAuthCacheService.evict(apiKey.getKeyHash());
+            return;
+        }
+
+        ApiKey update = new ApiKey();
+        update.setId(apiKey.getId());
+        update.setStatus(EntityStatus.DISABLED.getCode());
+        apiKeyMapper.updateById(update);
+
+        apiKeyAuthCacheService.evict(apiKey.getKeyHash());
+    }
+
+    @Override
+    public ApiKeyRateLimitResponse getRateLimit(Long id, AdminUserContext operator) {
+        ApiKey apiKey = requireApiKey(id);
+        assertCanAccessTenant(operator, apiKey.getTenantId());
+        return toRateLimitResponse(requireRateLimit(id));
+    }
+
+    @Override
+    @Transactional
+    public ApiKeyRateLimitResponse updateRateLimit(Long id, UpdateApiKeyRateLimitRequest request, AdminUserContext operator) {
+        ApiKey apiKey = requireApiKey(id);
+        assertCanAccessTenant(operator, apiKey.getTenantId());
+        validateRateLimitStatus(request.status());
+
+        ApiKeyRateLimit rateLimit = requireRateLimit(id);
+        rateLimit.setRpmLimit(request.rpmLimit());
+        rateLimit.setTpmLimit(request.tpmLimit());
+        rateLimit.setDailyReqLimit(request.dailyReqLimit());
+        rateLimit.setDailyTokenLimit(request.dailyTokenLimit());
+        rateLimit.setConcurrentLimit(request.concurrentLimit());
+        rateLimit.setStatus(request.status());
+        apiKeyRateLimitMapper.updateById(rateLimit);
+
+        apiKeyAuthCacheService.cacheEnabledKey(apiKey, rateLimit);
+
+        return toRateLimitResponse(requireRateLimit(id));
+    }
+
+    private void assertCanAccessTenant(AdminUserContext operator, Long tenantId) {
+        if (isSuperAdmin(operator)) {
+            return;
+        }
+        assertTenantAdminBound(operator);
+        if (!Objects.equals(operator.tenantId(), tenantId)) {
+            throw new AdminException(
+                    HttpStatus.FORBIDDEN.value(),
+                    "forbidden",
+                    "TENANT_ADMIN can only manage API keys in the bound tenant"
+            );
+        }
+    }
+
+    private void assertTenantAdminBound(AdminUserContext operator) {
+        if (operator.tenantId() == null) {
+            throw new AdminException(
+                    HttpStatus.FORBIDDEN.value(),
+                    "tenant_not_bound",
+                    "TENANT_ADMIN is not bound to a tenant"
+            );
+        }
+    }
+
+    private boolean isSuperAdmin(AdminUserContext operator) {
+        return operator != null && AdminRole.SUPER_ADMIN.name().equals(operator.role());
+    }
+
+    private void requireEnabledTenant(Long tenantId) {
+        Tenant tenant = tenantMapper.selectById(tenantId);
+        if (tenant == null || tenant.getStatus() == null
+                || tenant.getStatus() != EntityStatus.ENABLED.getCode()) {
+            throw new AdminException(HttpStatus.BAD_REQUEST.value(), "tenant_not_found", "Tenant not found or disabled");
+        }
+    }
+
+    private void validateDepartmentBelongsToTenant(Long tenantId, Long departmentId) {
+        if (departmentId == null) {
+            return;
+        }
+        Department department = departmentMapper.selectById(departmentId);
+        if (department == null
+                || !Objects.equals(department.getTenantId(), tenantId)
+                || department.getStatus() == null
+                || department.getStatus() != EntityStatus.ENABLED.getCode()) {
+            throw new AdminException(
+                    HttpStatus.BAD_REQUEST.value(),
+                    "department_not_found",
+                    "Department not found in tenant or disabled"
+            );
+        }
+    }
+
+    private void validateUserBelongsToTenant(Long tenantId, Long userId) {
+        InternalUser user = internalUserMapper.selectById(userId);
+        if (user == null
+                || !Objects.equals(user.getTenantId(), tenantId)
+                || user.getStatus() == null
+                || user.getStatus() != EntityStatus.ENABLED.getCode()) {
+            throw new AdminException(
+                    HttpStatus.BAD_REQUEST.value(),
+                    "user_not_found",
+                    "Internal user not found in tenant or disabled"
+            );
+        }
+    }
+
+    private void validateRateLimitStatus(Integer status) {
+        if (status == null
+                || (!Objects.equals(status, EntityStatus.ENABLED.getCode())
+                && !Objects.equals(status, EntityStatus.DISABLED.getCode()))) {
+            throw new AdminException(
+                    HttpStatus.BAD_REQUEST.value(),
+                    "invalid_rate_limit_status",
+                    "Rate limit status must be 1 (enabled) or 2 (disabled)"
+            );
+        }
+    }
+
+    private ApiKey requireApiKey(Long id) {
+        ApiKey apiKey = apiKeyMapper.selectById(id);
+        if (apiKey == null) {
+            throw new AdminException(HttpStatus.NOT_FOUND.value(), "api_key_not_found", "API key not found");
+        }
+        return apiKey;
+    }
+
+    private ApiKeyRateLimit requireRateLimit(Long apiKeyId) {
+        ApiKeyRateLimit rateLimit = apiKeyRateLimitMapper.selectOne(new LambdaQueryWrapper<ApiKeyRateLimit>()
+                .eq(ApiKeyRateLimit::getApiKeyId, apiKeyId));
+        if (rateLimit == null) {
+            throw new AdminException(
+                    HttpStatus.NOT_FOUND.value(),
+                    "rate_limit_not_found",
+                    "API key rate limit policy not found"
+            );
+        }
+        return rateLimit;
+    }
+
+    private String generatePlaintextKey() {
+        byte[] secret = new byte[SECRET_BYTE_LENGTH];
+        secureRandom.nextBytes(secret);
+        return KEY_PREFIX + HexFormat.of().formatHex(secret);
+    }
+
+    private String buildKeyPrefix(String plaintextKey) {
+        int visibleLength = Math.min(7, plaintextKey.length());
+        return plaintextKey.substring(0, visibleLength) + "...";
+    }
+
+    private String sha256Hex(String value) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 not available", ex);
+        }
+    }
+
+    private ApiKeyResponse toResponse(ApiKey apiKey) {
+        return new ApiKeyResponse(
+                apiKey.getId(),
+                apiKey.getTenantId(),
+                apiKey.getDepartmentId(),
+                apiKey.getUserId(),
+                apiKey.getBillingScope(),
+                apiKey.getName(),
+                apiKey.getKeyPrefix(),
+                apiKey.getStatus(),
+                apiKey.getExpiresAt(),
+                apiKey.getCreatedAt()
+        );
+    }
+
+    private ApiKeyRateLimitResponse toRateLimitResponse(ApiKeyRateLimit rateLimit) {
+        return new ApiKeyRateLimitResponse(
+                rateLimit.getApiKeyId(),
+                rateLimit.getRpmLimit(),
+                rateLimit.getTpmLimit(),
+                rateLimit.getDailyReqLimit(),
+                rateLimit.getDailyTokenLimit(),
+                rateLimit.getConcurrentLimit(),
+                rateLimit.getStatus(),
+                rateLimit.getUpdatedAt()
+        );
     }
 }

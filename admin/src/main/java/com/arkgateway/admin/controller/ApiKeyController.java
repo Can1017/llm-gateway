@@ -1,9 +1,11 @@
 package com.arkgateway.admin.controller;
 
 import com.arkgateway.admin.common.ApiResponse;
+import com.arkgateway.admin.dto.apikey.ApiKeyRateLimitResponse;
 import com.arkgateway.admin.dto.apikey.ApiKeyResponse;
 import com.arkgateway.admin.dto.apikey.CreateApiKeyRequest;
 import com.arkgateway.admin.dto.apikey.CreateApiKeyResult;
+import com.arkgateway.admin.dto.apikey.UpdateApiKeyRateLimitRequest;
 import com.arkgateway.admin.enums.AdminRole;
 import com.arkgateway.admin.security.RequireRole;
 import com.arkgateway.admin.service.AdminAuthService;
@@ -46,5 +48,17 @@ public class ApiKeyController {
     public ApiResponse<Void> disable(@PathVariable Long id) {
         apiKeyService.disable(id, adminAuthService.requireCurrentAdmin());
         return ApiResponse.ok(null);
+    }
+
+    @GetMapping("/keys/{id}/ratelimit")
+    public ApiResponse<ApiKeyRateLimitResponse> getRateLimit(@PathVariable Long id) {
+        return ApiResponse.ok(apiKeyService.getRateLimit(id, adminAuthService.requireCurrentAdmin()));
+    }
+
+    @PutMapping("/keys/{id}/ratelimit")
+    public ApiResponse<ApiKeyRateLimitResponse> updateRateLimit(
+            @PathVariable Long id,
+            @Valid @RequestBody UpdateApiKeyRateLimitRequest request) {
+        return ApiResponse.ok(apiKeyService.updateRateLimit(id, request, adminAuthService.requireCurrentAdmin()));
     }
 }

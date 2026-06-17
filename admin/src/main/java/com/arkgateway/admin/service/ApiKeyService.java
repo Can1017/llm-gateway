@@ -1,9 +1,11 @@
 package com.arkgateway.admin.service;
 
 import com.arkgateway.admin.common.AdminUserContext;
+import com.arkgateway.admin.dto.apikey.ApiKeyRateLimitResponse;
 import com.arkgateway.admin.dto.apikey.ApiKeyResponse;
 import com.arkgateway.admin.dto.apikey.CreateApiKeyRequest;
 import com.arkgateway.admin.dto.apikey.CreateApiKeyResult;
+import com.arkgateway.admin.dto.apikey.UpdateApiKeyRateLimitRequest;
 
 public interface ApiKeyService {
 
@@ -12,4 +14,8 @@ public interface ApiKeyService {
     ApiKeyResponse getById(Long id, AdminUserContext operator);
 
     void disable(Long id, AdminUserContext operator);
+
+    ApiKeyRateLimitResponse getRateLimit(Long id, AdminUserContext operator);
+
+    ApiKeyRateLimitResponse updateRateLimit(Long id, UpdateApiKeyRateLimitRequest request, AdminUserContext operator);
 }
