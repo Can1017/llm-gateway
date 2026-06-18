@@ -46,10 +46,11 @@ public class ModelPriceController {
     @GetMapping
     public ApiResponse<PageResult<ModelPriceResponse>> list(
             @RequestParam(required = false) String modelName,
+            @RequestParam(required = false) Long channelId,
             @RequestParam(required = false) Integer status,
             @RequestParam(defaultValue = "1") long pageNo,
             @RequestParam(defaultValue = "20") long pageSize) {
-        ModelPriceQuery query = new ModelPriceQuery(modelName, status, pageNo, pageSize);
+        ModelPriceQuery query = new ModelPriceQuery(modelName, channelId, status, pageNo, pageSize);
         return ApiResponse.ok(modelPriceService.list(query, adminAuthService.requireCurrentAdmin()));
     }
 

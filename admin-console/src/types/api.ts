@@ -1,0 +1,17 @@
+export interface ApiResponse<T> {
+  success: boolean
+  data: T | null
+  message: string | null
+}
+
+export interface PageResult<T> {
+  total: number
+  pageNo: number
+  pageSize: number
+  records: T[]
+}
+
+export type AdminRole = 'SUPER_ADMIN' | 'TENANT_ADMIN'
+export type EntityStatusName = 'ENABLED' | 'DISABLED'
+export type BillingScope = 'TENANT' | 'USER'
+export type InternalUserType = 'EMPLOYEE' | 'APPLICATION'

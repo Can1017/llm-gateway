@@ -13,6 +13,7 @@ import com.fasterxml.jackson.databind.annotation.JsonNaming;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -58,13 +59,23 @@ public class GatewayConfigCacheService {
         ModelPriceSnapshot snapshot = new ModelPriceSnapshot(
                 modelPrice.getId(),
                 modelPrice.getModelName(),
+                modelPrice.getChannelId(),
                 modelPrice.getPromptPricePer1m(),
+                modelPrice.getPromptPriceCacheHitPer1m(),
+                modelPrice.getPromptPriceCacheWritePer1m(),
                 modelPrice.getCompletionPricePer1m(),
                 modelPrice.getCurrency(),
                 modelPrice.getStatus(),
                 modelPrice.getUpdatedAt()
         );
-        writeJson(RedisKeyConstants.configModelPrice(modelPrice.getModelName()), snapshot);
+        writeJson(RedisKeyConstants.configModelPrice(modelPrice.getModelName(), modelPrice.getChannelId()), snapshot);
+    }
+
+    public void evictModelPrice(String modelName, Long channelId) {
+        if (!StringUtils.hasText(modelName) || channelId == null) {
+            return;
+        }
+        stringRedisTemplate.delete(RedisKeyConstants.configModelPrice(modelName, channelId));
     }
 
     private ChannelApiKeySnapshot toChannelApiKeySnapshot(ChannelApiKey apiKey) {
@@ -149,7 +160,10 @@ public class GatewayConfigCacheService {
     private record ModelPriceSnapshot(
             Long id,
             String modelName,
+            Long channelId,
             Long promptPricePer1m,
+            Long promptPriceCacheHitPer1m,
+            Long promptPriceCacheWritePer1m,
             Long completionPricePer1m,
             String currency,
             Integer status,

@@ -6,12 +6,14 @@ import com.arkgateway.admin.dto.modelprice.CreateModelPriceRequest;
 import com.arkgateway.admin.dto.modelprice.ModelPriceQuery;
 import com.arkgateway.admin.dto.modelprice.ModelPriceResponse;
 import com.arkgateway.admin.dto.modelprice.UpdateModelPriceRequest;
+import com.arkgateway.admin.entity.Channel;
 import com.arkgateway.admin.entity.ModelPrice;
 import com.arkgateway.admin.enums.AdminRole;
 import com.arkgateway.admin.enums.EntityStatus;
 import com.arkgateway.admin.exception.AdminException;
 import com.arkgateway.admin.gateway.GatewayConfigCacheService;
 import com.arkgateway.admin.gateway.GatewayConfigNotifier;
+import com.arkgateway.admin.mapper.ChannelMapper;
 import com.arkgateway.admin.mapper.ModelPriceMapper;
 import com.arkgateway.admin.service.ModelPriceService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
@@ -31,14 +33,17 @@ public class ModelPriceServiceImpl implements ModelPriceService {
     private static final String DEFAULT_CURRENCY = "CNY";
 
     private final ModelPriceMapper modelPriceMapper;
+    private final ChannelMapper channelMapper;
     private final GatewayConfigCacheService gatewayConfigCacheService;
     private final GatewayConfigNotifier gatewayConfigNotifier;
 
     public ModelPriceServiceImpl(
             ModelPriceMapper modelPriceMapper,
+            ChannelMapper channelMapper,
             GatewayConfigCacheService gatewayConfigCacheService,
             GatewayConfigNotifier gatewayConfigNotifier) {
         this.modelPriceMapper = modelPriceMapper;
+        this.channelMapper = channelMapper;
         this.gatewayConfigCacheService = gatewayConfigCacheService;
         this.gatewayConfigNotifier = gatewayConfigNotifier;
     }
@@ -46,20 +51,24 @@ public class ModelPriceServiceImpl implements ModelPriceService {
     @Override
     public ModelPriceResponse create(CreateModelPriceRequest request, AdminUserContext operator) {
         assertSuperAdmin(operator);
-        ensureModelNameAvailable(request.modelName(), null);
+        requireEnabledChannel(request.channelId());
+        ensureModelChannelAvailable(request.modelName(), request.channelId(), null);
 
         ModelPrice modelPrice = new ModelPrice();
         modelPrice.setModelName(request.modelName().trim());
+        modelPrice.setChannelId(request.channelId());
         modelPrice.setPromptPricePer1m(request.promptPricePer1m());
+        modelPrice.setPromptPriceCacheHitPer1m(request.promptPriceCacheHitPer1m());
+        modelPrice.setPromptPriceCacheWritePer1m(request.promptPriceCacheWritePer1m());
         modelPrice.setCompletionPricePer1m(request.completionPricePer1m());
         modelPrice.setCurrency(StringUtils.hasText(request.currency()) ? request.currency().trim() : DEFAULT_CURRENCY);
         modelPrice.setStatus(request.status() == null ? EntityStatus.ENABLED.getCode() : request.status().getCode());
         modelPriceMapper.insert(modelPrice);
 
-        gatewayConfigCacheService.cacheModelPrice(modelPrice);
-        gatewayConfigNotifier.notifyModelPriceChanged(modelPrice.getModelName());
-        log.info("Model price created: id={}, model={}, prompt={}, completion={}, by={}",
-                modelPrice.getId(), modelPrice.getModelName(), modelPrice.getPromptPricePer1m(),
+        syncModelPriceCache(modelPrice);
+        log.info("Model price created: id={}, model={}, channelId={}, promptMiss={}, promptHit={}, promptWrite={}, completion={}, by={}",
+                modelPrice.getId(), modelPrice.getModelName(), modelPrice.getChannelId(), modelPrice.getPromptPricePer1m(),
+                modelPrice.getPromptPriceCacheHitPer1m(), modelPrice.getPromptPriceCacheWritePer1m(),
                 modelPrice.getCompletionPricePer1m(), operator.username());
         return toResponse(modelPrice);
     }
@@ -78,10 +87,13 @@ public class ModelPriceServiceImpl implements ModelPriceService {
         if (StringUtils.hasText(query.modelName())) {
             wrapper.like(ModelPrice::getModelName, query.modelName().trim());
         }
+        if (query.channelId() != null) {
+            wrapper.eq(ModelPrice::getChannelId, query.channelId());
+        }
         if (query.status() != null) {
             wrapper.eq(ModelPrice::getStatus, query.status());
         }
-        wrapper.orderByAsc(ModelPrice::getModelName);
+        wrapper.orderByAsc(ModelPrice::getModelName).orderByAsc(ModelPrice::getChannelId);
 
         Page<ModelPrice> page = modelPriceMapper.selectPage(new Page<>(query.pageNo(), query.pageSize()), wrapper);
         List<ModelPriceResponse> records = page.getRecords().stream()
@@ -95,13 +107,32 @@ public class ModelPriceServiceImpl implements ModelPriceService {
         assertSuperAdmin(operator);
         ModelPrice modelPrice = requireModelPrice(id);
         String oldModelName = modelPrice.getModelName();
+        Long oldChannelId = modelPrice.getChannelId();
 
-        if (StringUtils.hasText(request.modelName()) && !Objects.equals(oldModelName, request.modelName().trim())) {
-            ensureModelNameAvailable(request.modelName(), id);
-            modelPrice.setModelName(request.modelName().trim());
+        String nextModelName = StringUtils.hasText(request.modelName()) ? request.modelName().trim() : oldModelName;
+        Long nextChannelId = request.channelId() != null ? request.channelId() : oldChannelId;
+
+        if (request.channelId() != null) {
+            requireEnabledChannel(request.channelId());
+        }
+        if (!Objects.equals(nextModelName, oldModelName) || !Objects.equals(nextChannelId, oldChannelId)) {
+            ensureModelChannelAvailable(nextModelName, nextChannelId, id);
+        }
+
+        if (StringUtils.hasText(request.modelName())) {
+            modelPrice.setModelName(nextModelName);
+        }
+        if (request.channelId() != null) {
+            modelPrice.setChannelId(nextChannelId);
         }
         if (request.promptPricePer1m() != null) {
             modelPrice.setPromptPricePer1m(request.promptPricePer1m());
+        }
+        if (request.promptPriceCacheHitPer1m() != null) {
+            modelPrice.setPromptPriceCacheHitPer1m(request.promptPriceCacheHitPer1m());
+        }
+        if (request.promptPriceCacheWritePer1m() != null) {
+            modelPrice.setPromptPriceCacheWritePer1m(request.promptPriceCacheWritePer1m());
         }
         if (request.completionPricePer1m() != null) {
             modelPrice.setCompletionPricePer1m(request.completionPricePer1m());
@@ -115,19 +146,40 @@ public class ModelPriceServiceImpl implements ModelPriceService {
 
         modelPriceMapper.updateById(modelPrice);
         ModelPrice updated = requireModelPrice(id);
-        gatewayConfigCacheService.cacheModelPrice(updated);
-        gatewayConfigNotifier.notifyModelPriceChanged(updated.getModelName());
-        log.info("Model price updated: id={}, model={}, prompt={}, completion={}, by={}",
-                updated.getId(), updated.getModelName(), updated.getPromptPricePer1m(),
+
+        if (!Objects.equals(oldModelName, updated.getModelName()) || !Objects.equals(oldChannelId, updated.getChannelId())) {
+            gatewayConfigCacheService.evictModelPrice(oldModelName, oldChannelId);
+        }
+        syncModelPriceCache(updated);
+        log.info("Model price updated: id={}, model={}, channelId={}, promptMiss={}, promptHit={}, promptWrite={}, completion={}, by={}",
+                updated.getId(), updated.getModelName(), updated.getChannelId(), updated.getPromptPricePer1m(),
+                updated.getPromptPriceCacheHitPer1m(), updated.getPromptPriceCacheWritePer1m(),
                 updated.getCompletionPricePer1m(), operator.username());
         return toResponse(updated);
     }
 
-    private void ensureModelNameAvailable(String modelName, Long currentId) {
+    private void syncModelPriceCache(ModelPrice modelPrice) {
+        gatewayConfigCacheService.cacheModelPrice(modelPrice);
+        gatewayConfigNotifier.notifyModelPriceChanged(modelPrice.getModelName(), modelPrice.getChannelId());
+    }
+
+    private void ensureModelChannelAvailable(String modelName, Long channelId, Long currentId) {
         ModelPrice existing = modelPriceMapper.selectOne(new LambdaQueryWrapper<ModelPrice>()
-                .eq(ModelPrice::getModelName, modelName.trim()));
+                .eq(ModelPrice::getModelName, modelName.trim())
+                .eq(ModelPrice::getChannelId, channelId));
         if (existing != null && !Objects.equals(existing.getId(), currentId)) {
-            throw new AdminException(HttpStatus.CONFLICT.value(), "model_price_exists", "Model price already exists");
+            throw new AdminException(
+                    HttpStatus.CONFLICT.value(),
+                    "model_price_exists",
+                    "Model price already exists for this model and channel"
+            );
+        }
+    }
+
+    private void requireEnabledChannel(Long channelId) {
+        Channel channel = channelMapper.selectById(channelId);
+        if (channel == null || !Objects.equals(channel.getStatus(), EntityStatus.ENABLED.getCode())) {
+            throw new AdminException(HttpStatus.BAD_REQUEST.value(), "channel_not_found", "Channel not found or disabled");
         }
     }
 
@@ -149,7 +201,10 @@ public class ModelPriceServiceImpl implements ModelPriceService {
         return new ModelPriceResponse(
                 modelPrice.getId(),
                 modelPrice.getModelName(),
+                modelPrice.getChannelId(),
                 modelPrice.getPromptPricePer1m(),
+                modelPrice.getPromptPriceCacheHitPer1m(),
+                modelPrice.getPromptPriceCacheWritePer1m(),
                 modelPrice.getCompletionPricePer1m(),
                 modelPrice.getCurrency(),
                 modelPrice.getStatus(),

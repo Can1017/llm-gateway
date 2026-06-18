@@ -18,7 +18,10 @@ public class ModelPrice {
     @TableId(type = IdType.AUTO)
     private Long id;
     private String modelName;
+    private Long channelId;
     private Long promptPricePer1m;
+    private Long promptPriceCacheHitPer1m;
+    private Long promptPriceCacheWritePer1m;
     private Long completionPricePer1m;
     private String currency;
     private Integer status;

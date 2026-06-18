@@ -237,16 +237,21 @@ CREATE TABLE IF NOT EXISTS `model_mapping` (
 CREATE TABLE IF NOT EXISTS `model_price` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
   `model_name` VARCHAR(128) NOT NULL COMMENT 'Gateway model name used for internal settlement',
-  `prompt_price_per_1m` BIGINT NOT NULL DEFAULT 0 COMMENT 'Prompt token price per 1M tokens',
+  `channel_id` BIGINT NOT NULL COMMENT 'Upstream channel id for channel-scoped pricing',
+  `prompt_price_per_1m` BIGINT NOT NULL DEFAULT 0 COMMENT 'Cache-miss prompt token price per 1M tokens',
+  `prompt_price_cache_hit_per_1m` BIGINT NOT NULL DEFAULT 0 COMMENT 'Cache-hit prompt token price per 1M tokens',
+  `prompt_price_cache_write_per_1m` BIGINT NOT NULL DEFAULT 0 COMMENT 'Cache-write prompt token price per 1M tokens',
   `completion_price_per_1m` BIGINT NOT NULL DEFAULT 0 COMMENT 'Completion token price per 1M tokens',
   `currency` CHAR(3) NOT NULL DEFAULT 'CNY',
   `status` TINYINT NOT NULL DEFAULT 1 COMMENT '1-enabled, 2-disabled',
   `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`id`),
-  UNIQUE KEY `uk_model_price_name` (`model_name`),
-  KEY `idx_model_price_status` (`status`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Internal transfer pricing by Gateway model';
+  UNIQUE KEY `uk_model_price_model_channel` (`model_name`, `channel_id`),
+  KEY `idx_model_price_channel` (`channel_id`, `status`),
+  KEY `idx_model_price_status` (`status`),
+  CONSTRAINT `fk_model_price_channel` FOREIGN KEY (`channel_id`) REFERENCES `channel` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Internal transfer pricing by Gateway model and channel';
 
 -- ----------------------------------------------------------
 -- 12. Request audit logs
@@ -505,12 +510,19 @@ ON DUPLICATE KEY UPDATE
   `canary_percent` = VALUES(`canary_percent`),
   `status` = VALUES(`status`);
 
-INSERT INTO `model_price` (`id`, `model_name`, `prompt_price_per_1m`, `completion_price_per_1m`, `currency`, `status`)
+INSERT INTO `model_price` (
+  `id`, `model_name`, `channel_id`, `prompt_price_per_1m`, `prompt_price_cache_hit_per_1m`,
+  `prompt_price_cache_write_per_1m`, `completion_price_per_1m`, `currency`, `status`
+)
 VALUES
-  (1, 'gpt-4', 4000000, 12000000, 'CNY', 1),
-  (2, 'deepseek-chat', 1000000, 2000000, 'CNY', 1)
+  (1, 'gpt-4', 1, 4000000, 2000000, 5000000, 12000000, 'CNY', 1),
+  (2, 'gpt-4', 2, 3500000, 1500000, 4000000, 10000000, 'CNY', 1),
+  (3, 'deepseek-chat', 2, 1000000, 0, 1000000, 2000000, 'CNY', 1)
 ON DUPLICATE KEY UPDATE
+  `channel_id` = VALUES(`channel_id`),
   `prompt_price_per_1m` = VALUES(`prompt_price_per_1m`),
+  `prompt_price_cache_hit_per_1m` = VALUES(`prompt_price_cache_hit_per_1m`),
+  `prompt_price_cache_write_per_1m` = VALUES(`prompt_price_cache_write_per_1m`),
   `completion_price_per_1m` = VALUES(`completion_price_per_1m`),
   `currency` = VALUES(`currency`),
   `status` = VALUES(`status`);

@@ -42,7 +42,7 @@ public final class RedisKeyConstants {
         return CONFIG_MODEL_MAPPINGS_PREFIX + gatewayModelName;
     }
 
-    public static String configModelPrice(String modelName) {
-        return CONFIG_MODEL_PRICE_PREFIX + modelName;
+    public static String configModelPrice(String modelName, Long channelId) {
+        return CONFIG_MODEL_PRICE_PREFIX + modelName + ":" + channelId;
     }
 }

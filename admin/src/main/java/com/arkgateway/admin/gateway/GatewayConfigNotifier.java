@@ -45,8 +45,8 @@ public class GatewayConfigNotifier {
         notifyChanged("MODEL_MAPPING", "MODEL_MAPPING_UPDATED", String.valueOf(modelMappingId));
     }
 
-    public void notifyModelPriceChanged(String modelName) {
-        notifyChanged("MODEL_PRICE", "MODEL_PRICE_UPDATED", modelName);
+    public void notifyModelPriceChanged(String modelName, Long channelId) {
+        notifyChanged("MODEL_PRICE", "MODEL_PRICE_UPDATED", modelName + ":" + channelId);
     }
 
     private void notifyChanged(String configType, String eventType, String resourceId) {

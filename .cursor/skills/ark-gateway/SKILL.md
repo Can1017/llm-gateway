@@ -105,14 +105,14 @@ balance:user:{userId}
 config:version
 config:channel:{channelId}
 config:model:mappings:{gatewayModelName}
-config:model:price:{modelName}
+config:model:price:{modelName}:{channelId}
 ```
 
 ## Async Billing
 
 - Gateway emits `BillingEvent` **after stream ends** (success or terminal failure with usage). Event carries `billingScope` + `userId` + `promptCacheHitTokens` / `promptCacheMissTokens` / `promptCacheWriteTokens` alongside `apiKeyId`.
   - Gateway sets `costUnits = 0` — it never calculates cost. It only reports raw token counts.
-  - Billing Engine reads `model_price` (four-tier: cache-hit / cache-miss / cache-write / completion) and computes `costUnits`.
+  - Billing Engine reads `model_price` (four-tier: cache-hit / cache-miss / cache-write / completion, keyed by `(modelName, channelId)`) and computes `costUnits`.
 - Billing Engine resolves the deduction target from `billingScope`:
   - `TENANT` → deduct `balance:tenant:{tenantId}`
   - `USER`   → deduct `balance:user:{userId}`

@@ -478,6 +478,7 @@ class WindowAccumulator {
   - `TENANT` → 扣减 `balance:tenant:{tenantId}`，`billing_ledger.balance_entity_type = TENANT`，`balance_entity_id = tenantId`
   - `USER`   → 扣减 `balance:user:{userId}`，`billing_ledger.balance_entity_type = USER`，`balance_entity_id = userId`
 - Billing Engine 按 `(tenantId, apiKeyId, model, channelId, dateHour)` 聚合，大幅减少 Redis 往返和网络 IO。聚合键不区分 `billing_scope`——同一 Key 的所有事件必然路由到同一余额池。
+- Billing Engine 扣费时以 `(billingEvent.modelName, billingEvent.channelId)` 查 `model_price`，实现**渠道级精准定价**。同一 gateway 模型名通过不同渠道提供服务时，各自使用对应渠道的定价策略——这在 cost passthrough 模式下尤为关键（百炼和 DeepSeek 采购价不同，内部结算价也不同）。定价变更时 Billing Engine 异步拉取 Redis 最新缓存后自然生效，无需通知 Gateway。
 - 批量 Redis Lua 扣费：一条 Lua 脚本处理一个批次的余额操作，保证原子性。
 - MySQL 批量 INSERT 账单流水：一个 batch 写入多条 ledger 记录。
 - Kafka offset 在批量刷新 **成功后** 提交（at-least-once），确保进程崩溃时未计费事件可重放。
@@ -503,8 +504,8 @@ class WindowAccumulator {
 - `api_key_rate_limits`：Key 级 RPM / TPM / 日额度策略。
 - `balances`：余额快照，支持 `TENANT`、`USER`、`API_KEY`（预留）三种实体类型，以 `(entity_type, entity_id)` 唯一标识一个余额账户。
 - `channels`：上游渠道，如百炼、OpenAI、DeepSeek。
-- `model_mappings`：对外模型名到上游模型名的映射。
-- `model_prices`：内部结算单价，按模型区分 prompt cache miss / cache hit / cache write 三档及 completion 单价。
+- `model_mappings`：对外模型名 → 上游渠道 + 上游模型名的路由映射，每个映射绑定一个 `channel_id`。
+- `model_prices`：内部结算单价，以 `(model_name, channel_id)` 唯一标识一个定价实体。同一 gateway 模型名在不同渠道可以设置不同价格（如百炼渠道的 gpt-4 和 DeepSeek 渠道的 gpt-4 内部结算价不同），按 prompt cache miss / cache hit / cache write 三档及 completion 四维定价。
 - `request_logs`：请求审计日志。
 - `failover_events`：熔断降级事件。
 - `billing_events`：计费事件归档。
@@ -532,7 +533,7 @@ circuit:channel:{channelId}        -> optional shared circuit state
 config:version                     -> global config version
 config:channel:{channelId}         -> ChannelConfigSnapshot JSON
 config:model:mappings:{modelName}  -> active ModelMapping snapshot JSON
-config:model:price:{modelName}     -> ModelPrice snapshot JSON
+config:model:price:{modelName}:{channelId} -> ModelPrice snapshot JSON
 ```
 
 熔断状态第一阶段可以只放 Gateway 进程内存；多副本一致性不是第一阶段强需求。后续如需跨节点共享，可将状态摘要写入 Redis。
@@ -541,16 +542,18 @@ config:model:price:{modelName}     -> ModelPrice snapshot JSON
 
 本系统摒弃传统开源网关模糊的”虚拟倍率”计费，采用以十万分之一法币（Micro-currency）为基准的绝对值定价模型。平台超管通过 Java Control Admin 独立维护各模型的单价策略。
 
+**定价粒度**：以 `(model_name, channel_id)` 唯一标识一个定价实体，而非仅按 `model_name`。同一 gateway 模型名经不同上游渠道提供服务时（如 gpt-4 既映射到百炼 qwen-max 又映射到 DeepSeek deepseek-chat），可各自设置独立的四档单价。Billing Engine 扣费时根据 `BillingEvent` 中的 `(modelName, channelId)` 查询对应定价，实现渠道级精准成本透传。
+
 **定价维度：**
 
-每个模型支持四个独立单价：
+每个 `(model_name, channel_id)` 支持四个独立单价：
 
-| 单价字段 | 含义 | 示例（gpt-4） |
-|---|---|---|
-| `prompt_price_per_1m` | Cache Miss 基准价（最初定义的 prompt 单价） | 4,000,000 (¥40/1M tokens) |
-| `prompt_price_cache_hit_per_1m` | 上游缓存命中的 prompt token 单价 | 2,000,000 (¥20/1M tokens，减半) |
-| `prompt_price_cache_write_per_1m` | 新写入上游缓存的 prompt token 单价 | 5,000,000 (¥50/1M tokens) |
-| `completion_price_per_1m` | Completion token 单价（不变） | 12,000,000 (¥120/1M tokens) |
+| 单价字段 | 含义 | 示例（gpt-4 @ 百炼） | 示例（gpt-4 @ DeepSeek） |
+|---|---|---|---|
+| `prompt_price_per_1m` | Cache Miss 基准价 | 4,000,000 (¥40/1M) | 1,000,000 (¥10/1M) |
+| `prompt_price_cache_hit_per_1m` | 上游缓存命中的 prompt token 单价 | 2,000,000 (¥20/1M) | 0 (¥0/1M) |
+| `prompt_price_cache_write_per_1m` | 新写入上游缓存的 prompt token 单价 | 5,000,000 (¥50/1M) | 1,000,000 (¥10/1M) |
+| `completion_price_per_1m` | Completion token 单价 | 12,000,000 (¥120/1M) | 2,000,000 (¥20/1M) |
 
 **定价模型**：`costUnits = (hitTokens × hitPrice + missTokens × basePrice + writeTokens × writePrice + completionTokens × completionPrice) / 1,000,000`
 
