@@ -15,6 +15,7 @@ description: >-
 Before non-trivial changes, read [PROJECT_FINAL_PLAN.md](PROJECT_FINAL_PLAN.md).
 
 - **Authoritative**: `PROJECT_FINAL_PLAN.md`
+- **Agent Governance**: `AGENT_GOVERNANCE.md`（DeerFlow 融合、Agent 流量治理、在途预算熔断）
 - **Historical / draft**: `PROJECT_DESIGN.md`
 - **MVP reference only**: `day10-sse.go`, `gateway_config.go`, `store/`
 
