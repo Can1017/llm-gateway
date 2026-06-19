@@ -9,14 +9,28 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/openai"
+	"github.com/Always-Swiftie/ArkGateway/gateway/store"
 )
 
 func main() {
 	addr := envOrDefault("GATEWAY_ADDR", ":8080")
 
+	redisStore, err := store.NewRedisFromEnv()
+	if err != nil {
+		log.Fatalf("redis store: %v", err)
+	}
+	defer func() {
+		if err := redisStore.Close(); err != nil {
+			log.Printf("redis close: %v", err)
+		}
+	}()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", healthHandler)
 	mux.HandleFunc("GET /ready", readyHandler)
+	mux.HandleFunc("POST /v1/chat/completions", openai.NewHandler(log.Default(), redisStore).ChatCompletions)
 
 	srv := &http.Server{
 		Addr:              addr,

@@ -1,0 +1,234 @@
+package openai
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"log"
+	"net/http"
+	"time"
+
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/auth"
+)
+
+const maxRequestBodyBytes = 8 << 20
+
+type Handler struct {
+	logger   *log.Logger
+	keyStore auth.KeyStore
+}
+
+func NewHandler(logger *log.Logger, keyStore auth.KeyStore) *Handler {
+	return &Handler{
+		logger:   logger,
+		keyStore: keyStore,
+	}
+}
+
+type chatCompletionRequest struct {
+	Model    string            `json:"model"`
+	Messages []json.RawMessage `json:"messages"`
+	Stream   bool              `json:"stream"`
+}
+
+func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
+	keyDigest, err := auth.AuthenticateGatewayKey(r.Context(), r.Header.Get("Authorization"), h.keyStore)
+	if err != nil {
+		if auth.IsUnauthorizedKeyError(err) {
+			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", err.Error())
+			return
+		}
+		h.logger.Printf("gateway api key auth failed: %v", err)
+		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Auth cache is temporarily unavailable")
+		return
+	}
+
+	h.logger.Printf(
+		"gateway api key parsed: key_prefix=%s key_hash=%s redis_key=%s",
+		keyDigest.KeyPrefix,
+		keyDigest.KeyHash,
+		keyDigest.RedisKey,
+	)
+
+	var request chatCompletionRequest
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
+	if err := decoder.Decode(&request); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "Request body must be valid JSON")
+		return
+	}
+	if request.Model == "" {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "model is required")
+		return
+	}
+	if len(request.Messages) == 0 {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "messages is required")
+		return
+	}
+
+	h.logger.Printf(
+		"openai chat completions entry: model=%s stream=%t message_count=%d",
+		request.Model,
+		request.Stream,
+		len(request.Messages),
+	)
+
+	if request.Stream {
+		writeStreamPlaceholder(w, request.Model)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, chatCompletionResponse{
+		ID:      newCompletionID(),
+		Object:  "chat.completion",
+		Created: time.Now().Unix(),
+		Model:   request.Model,
+		Choices: []chatCompletionChoice{
+			{
+				Index: 0,
+				Message: chatMessage{
+					Role:    "assistant",
+					Content: "ArkGateway OpenAI-compatible entry is ready. Upstream routing will be attached in a later day.",
+				},
+				FinishReason: "stop",
+			},
+		},
+		Usage: tokenUsage{},
+	})
+}
+
+type openAIErrorResponse struct {
+	Error openAIError `json:"error"`
+}
+
+type openAIError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type chatCompletionResponse struct {
+	ID      string                 `json:"id"`
+	Object  string                 `json:"object"`
+	Created int64                  `json:"created"`
+	Model   string                 `json:"model"`
+	Choices []chatCompletionChoice `json:"choices"`
+	Usage   tokenUsage             `json:"usage"`
+}
+
+type chatCompletionChoice struct {
+	Index        int         `json:"index"`
+	Message      chatMessage `json:"message"`
+	FinishReason string      `json:"finish_reason"`
+}
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type tokenUsage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+type streamChunk struct {
+	ID      string         `json:"id"`
+	Object  string         `json:"object"`
+	Created int64          `json:"created"`
+	Model   string         `json:"model"`
+	Choices []streamChoice `json:"choices"`
+}
+
+type streamChoice struct {
+	Index        int         `json:"index"`
+	Delta        streamDelta `json:"delta"`
+	FinishReason *string     `json:"finish_reason"`
+}
+
+type streamDelta struct {
+	Role    string `json:"role,omitempty"`
+	Content string `json:"content,omitempty"`
+}
+
+func writeStreamPlaceholder(w http.ResponseWriter, model string) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeOpenAIError(w, http.StatusInternalServerError, "server_error", "Streaming is not supported by the HTTP server")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	id := newCompletionID()
+	created := time.Now().Unix()
+	writeSSE(w, streamChunk{
+		ID:      id,
+		Object:  "chat.completion.chunk",
+		Created: created,
+		Model:   model,
+		Choices: []streamChoice{
+			{
+				Index: 0,
+				Delta: streamDelta{
+					Role:    "assistant",
+					Content: "ArkGateway OpenAI-compatible streaming entry is ready.",
+				},
+				FinishReason: nil,
+			},
+		},
+	})
+	flusher.Flush()
+
+	stop := "stop"
+	writeSSE(w, streamChunk{
+		ID:      id,
+		Object:  "chat.completion.chunk",
+		Created: created,
+		Model:   model,
+		Choices: []streamChoice{
+			{
+				Index:        0,
+				Delta:        streamDelta{},
+				FinishReason: &stop,
+			},
+		},
+	})
+	_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	flusher.Flush()
+}
+
+func writeSSE(w http.ResponseWriter, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	_, _ = w.Write([]byte("data: "))
+	_, _ = w.Write(data)
+	_, _ = w.Write([]byte("\n\n"))
+}
+
+func writeOpenAIError(w http.ResponseWriter, status int, code string, message string) {
+	writeJSON(w, status, openAIErrorResponse{
+		Error: openAIError{
+			Code:    code,
+			Message: message,
+		},
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func newCompletionID() string {
+	var randomBytes [8]byte
+	if _, err := rand.Read(randomBytes[:]); err != nil {
+		return "chatcmpl-" + time.Now().Format("20060102150405")
+	}
+	return "chatcmpl-" + hex.EncodeToString(randomBytes[:])
+}
