@@ -4,8 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 )
 
@@ -15,10 +15,13 @@ var (
 	ErrMissingAuthorization = errors.New("missing authorization header")
 	ErrInvalidBearerToken   = errors.New("authorization must be Bearer token")
 	ErrAPIKeyNotFound       = errors.New("gateway api key not found in auth cache")
+	ErrAPIKeyDisabled       = errors.New("gateway api key is disabled")
+	ErrAPIKeyContextInvalid = errors.New("gateway api key context is invalid")
 )
 
 type KeyStore interface {
 	Exists(ctx context.Context, key string) (bool, error)
+	Get(ctx context.Context, key string) (string, error)
 }
 
 type GatewayKeyDigest struct {
@@ -46,27 +49,39 @@ func ParseGatewayKey(headerValue string) (GatewayKeyDigest, error) {
 	}, nil
 }
 
-func AuthenticateGatewayKey(ctx context.Context, headerValue string, store KeyStore) (GatewayKeyDigest, error) {
+func AuthenticateGatewayKey(ctx context.Context, headerValue string, store KeyStore) (context.Context, GatewayKeyDigest, error) {
 	digest, err := ParseGatewayKey(headerValue)
 	if err != nil {
-		return GatewayKeyDigest{}, err
+		return ctx, GatewayKeyDigest{}, err
 	}
 
-	exists, err := store.Exists(ctx, digest.RedisKey)
+	value, err := store.Get(ctx, digest.RedisKey)
 	if err != nil {
-		return digest, fmt.Errorf("auth cache lookup failed: %w", err)
+		return ctx, digest, ErrAPIKeyContextInvalid
 	}
-	if !exists {
-		return digest, fmt.Errorf("%w: redis_key=%s", ErrAPIKeyNotFound, digest.RedisKey)
+	if value == "" {
+		return ctx, digest, ErrAPIKeyNotFound
 	}
 
-	return digest, nil
+	var apiKeyContext ApiKeyContext
+	if err = json.Unmarshal([]byte(value), &apiKeyContext); err != nil {
+		return ctx, digest, ErrAPIKeyContextInvalid
+	}
+
+	if apiKeyContext.Status != 1 {
+		return ctx, digest, ErrAPIKeyDisabled
+	}
+
+	return WithApiKeyContext(ctx, apiKeyContext), digest, nil
 }
 
 func IsUnauthorizedKeyError(err error) bool {
 	return errors.Is(err, ErrMissingAuthorization) ||
 		errors.Is(err, ErrInvalidBearerToken) ||
 		errors.Is(err, ErrAPIKeyNotFound)
+}
+func IsApiKeyDisableError(err error) bool {
+	return errors.Is(err, ErrAPIKeyDisabled)
 }
 
 func SHA256Hex(value string) string {

@@ -7,11 +7,24 @@ import (
 )
 
 type fakeKeyStore struct {
-	keys map[string]bool
+	values map[string]string
 }
 
 func (f fakeKeyStore) Exists(_ context.Context, key string) (bool, error) {
-	return f.keys[key], nil
+	_, ok := f.values[key]
+	return ok, nil
+}
+
+func (f fakeKeyStore) Get(_ context.Context, key string) (string, error) {
+	value, ok := f.values[key]
+	if !ok {
+		return "", nil
+	}
+	return value, nil
+}
+
+func activeAPIKeyContextJSON() string {
+	return `{"api_key_id":1,"tenant_id":1,"billing_scope":"TENANT","status":1,"key_prefix":"sk-test...","rate_limit_policy":{"rpm_limit":60,"tpm_limit":100000,"status":1}}`
 }
 
 func TestParseGatewayKey(t *testing.T) {
@@ -47,20 +60,45 @@ func TestAuthenticateGatewayKeyFound(t *testing.T) {
 		t.Fatalf("ParseGatewayKey returned error: %v", err)
 	}
 
-	store := fakeKeyStore{keys: map[string]bool{digest.RedisKey: true}}
-	authenticated, err := AuthenticateGatewayKey(context.Background(), "Bearer sk-test-secret", store)
+	store := fakeKeyStore{values: map[string]string{
+		digest.RedisKey: activeAPIKeyContextJSON(),
+	}}
+	ctx, authenticated, err := AuthenticateGatewayKey(context.Background(), "Bearer sk-test-secret", store)
 	if err != nil {
 		t.Fatalf("AuthenticateGatewayKey returned error: %v", err)
 	}
 	if authenticated.RedisKey != digest.RedisKey {
 		t.Fatalf("RedisKey = %q, want %q", authenticated.RedisKey, digest.RedisKey)
 	}
+
+	apiKeyContext, ok := ApiKeyContextFromContext(ctx)
+	if !ok {
+		t.Fatal("ApiKeyContextFromContext returned false")
+	}
+	if apiKeyContext.ApiKeyId != 1 {
+		t.Fatalf("ApiKeyId = %d, want 1", apiKeyContext.ApiKeyId)
+	}
 }
 
 func TestAuthenticateGatewayKeyNotFound(t *testing.T) {
-	store := fakeKeyStore{keys: map[string]bool{}}
-	_, err := AuthenticateGatewayKey(context.Background(), "Bearer sk-test-secret", store)
+	store := fakeKeyStore{values: map[string]string{}}
+	_, _, err := AuthenticateGatewayKey(context.Background(), "Bearer sk-test-secret", store)
 	if !errors.Is(err, ErrAPIKeyNotFound) {
 		t.Fatalf("error = %v, want %v", err, ErrAPIKeyNotFound)
+	}
+}
+
+func TestAuthenticateGatewayKeyDisabled(t *testing.T) {
+	digest, err := ParseGatewayKey("Bearer sk-test-secret")
+	if err != nil {
+		t.Fatalf("ParseGatewayKey returned error: %v", err)
+	}
+
+	store := fakeKeyStore{values: map[string]string{
+		digest.RedisKey: `{"api_key_id":1,"tenant_id":1,"billing_scope":"TENANT","status":0,"key_prefix":"sk-test...","rate_limit_policy":{"status":1}}`,
+	}}
+	_, _, err = AuthenticateGatewayKey(context.Background(), "Bearer sk-test-secret", store)
+	if !errors.Is(err, ErrAPIKeyDisabled) {
+		t.Fatalf("error = %v, want %v", err, ErrAPIKeyDisabled)
 	}
 }

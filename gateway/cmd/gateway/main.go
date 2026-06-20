@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/openai"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
 	"github.com/Always-Swiftie/ArkGateway/gateway/store"
 )
 
@@ -30,7 +31,8 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", healthHandler)
 	mux.HandleFunc("GET /ready", readyHandler)
-	mux.HandleFunc("POST /v1/chat/completions", openai.NewHandler(log.Default(), redisStore).ChatCompletions)
+	rateLimiter := ratelimit.NewLimiter(redisStore)
+	mux.HandleFunc("POST /v1/chat/completions", openai.NewHandler(log.Default(), redisStore, rateLimiter).ChatCompletions)
 
 	srv := &http.Server{
 		Addr:              addr,

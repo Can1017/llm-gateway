@@ -4,24 +4,28 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"time"
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/auth"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
 )
 
 const maxRequestBodyBytes = 8 << 20
 
 type Handler struct {
-	logger   *log.Logger
-	keyStore auth.KeyStore
+	logger    *log.Logger
+	keyStore  auth.KeyStore
+	rateLimit *ratelimit.Limiter
 }
 
-func NewHandler(logger *log.Logger, keyStore auth.KeyStore) *Handler {
+func NewHandler(logger *log.Logger, keyStore auth.KeyStore, rateLimit *ratelimit.Limiter) *Handler {
 	return &Handler{
-		logger:   logger,
-		keyStore: keyStore,
+		logger:    logger,
+		keyStore:  keyStore,
+		rateLimit: rateLimit,
 	}
 }
 
@@ -32,10 +36,14 @@ type chatCompletionRequest struct {
 }
 
 func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
-	keyDigest, err := auth.AuthenticateGatewayKey(r.Context(), r.Header.Get("Authorization"), h.keyStore)
+	ctx, keyDigest, err := auth.AuthenticateGatewayKey(r.Context(), r.Header.Get("Authorization"), h.keyStore)
 	if err != nil {
 		if auth.IsUnauthorizedKeyError(err) {
 			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", err.Error())
+			return
+		}
+		if auth.IsApiKeyDisableError(err) {
+			writeOpenAIError(w, http.StatusForbidden, "invalid_api_key", err.Error())
 			return
 		}
 		h.logger.Printf("gateway api key auth failed: %v", err)
@@ -63,6 +71,31 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if len(request.Messages) == 0 {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "messages is required")
 		return
+	}
+
+	if h.rateLimit != nil {
+		apiKeyContext, ok := auth.ApiKeyContextFromContext(ctx)
+		if !ok {
+			h.logger.Printf("gateway api key context missing after auth")
+			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Auth context is temporarily unavailable")
+			return
+		}
+
+		messagesJSONLen := 0
+		for _, message := range request.Messages {
+			messagesJSONLen += len(message)
+		}
+		_, err = h.rateLimit.CheckAndDeduct(ctx, apiKeyContext, ratelimit.EstimateRequestTokens(messagesJSONLen))
+		if err != nil {
+			if errors.Is(err, ratelimit.ErrRateLimitExceeded) {
+				w.Header().Set("Retry-After", "60")
+				writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "Rate limit exceeded for this API key")
+				return
+			}
+			h.logger.Printf("gateway rate limit check failed: %v", err)
+			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Rate limit service is temporarily unavailable")
+			return
+		}
 	}
 
 	h.logger.Printf(

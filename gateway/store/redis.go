@@ -68,6 +68,22 @@ func (s *RedisStore) Set(ctx context.Context, key string, value string) error {
 	return nil
 }
 
+func (s *RedisStore) ScriptLoad(ctx context.Context, script string) (string, error) {
+	sha, err := s.client.ScriptLoad(ctx, script).Result()
+	if err != nil {
+		return "", fmt.Errorf("redis SCRIPT LOAD: %w", err)
+	}
+	return sha, nil
+}
+
+func (s *RedisStore) EvalSHA(ctx context.Context, sha string, keys []string, args ...interface{}) (interface{}, error) {
+	result, err := s.client.EvalSha(ctx, sha, keys, args...).Result()
+	if err != nil {
+		return nil, fmt.Errorf("redis EVALSHA %q: %w", sha, err)
+	}
+	return result, nil
+}
+
 func (s *RedisStore) Close() error {
 	if s == nil || s.client == nil {
 		return nil
