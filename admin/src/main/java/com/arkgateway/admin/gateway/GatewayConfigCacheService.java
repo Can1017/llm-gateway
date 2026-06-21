@@ -6,6 +6,7 @@ import com.arkgateway.admin.entity.ChannelApiKey;
 import com.arkgateway.admin.entity.ModelMapping;
 import com.arkgateway.admin.entity.ModelPrice;
 import com.arkgateway.admin.exception.AdminException;
+import com.arkgateway.admin.security.UpstreamKeyCryptoService;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -23,10 +24,15 @@ public class GatewayConfigCacheService {
 
     private final StringRedisTemplate stringRedisTemplate;
     private final ObjectMapper objectMapper;
+    private final UpstreamKeyCryptoService upstreamKeyCryptoService;
 
-    public GatewayConfigCacheService(StringRedisTemplate stringRedisTemplate, ObjectMapper objectMapper) {
+    public GatewayConfigCacheService(
+            StringRedisTemplate stringRedisTemplate,
+            ObjectMapper objectMapper,
+            UpstreamKeyCryptoService upstreamKeyCryptoService) {
         this.stringRedisTemplate = stringRedisTemplate;
         this.objectMapper = objectMapper;
+        this.upstreamKeyCryptoService = upstreamKeyCryptoService;
     }
 
     public void cacheChannel(Channel channel, List<ChannelApiKey> apiKeys) {
@@ -82,7 +88,7 @@ public class GatewayConfigCacheService {
         return new ChannelApiKeySnapshot(
                 apiKey.getId(),
                 apiKey.getName(),
-                apiKey.getUpstreamKeyEncrypted(),
+                upstreamKeyCryptoService.decrypt(apiKey.getUpstreamKeyEncrypted()),
                 apiKey.getKeyPrefix(),
                 apiKey.getStatus(),
                 apiKey.getExpiresAt()
@@ -136,7 +142,7 @@ public class GatewayConfigCacheService {
     private record ChannelApiKeySnapshot(
             Long id,
             String name,
-            String upstreamKeyEncrypted,
+            String upstreamKey,
             String keyPrefix,
             Integer status,
             LocalDateTime expiresAt

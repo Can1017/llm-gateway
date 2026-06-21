@@ -10,8 +10,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/balance"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/openai"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 	"github.com/Always-Swiftie/ArkGateway/gateway/store"
 )
 
@@ -32,7 +35,9 @@ func main() {
 	mux.HandleFunc("GET /health", healthHandler)
 	mux.HandleFunc("GET /ready", readyHandler)
 	rateLimiter := ratelimit.NewLimiter(redisStore)
-	mux.HandleFunc("POST /v1/chat/completions", openai.NewHandler(log.Default(), redisStore, rateLimiter).ChatCompletions)
+	balancePrecheck := balance.NewPrecheck(redisStore)
+	channelRouter := router.New(redisStore, circuitbreaker.NewRegistry())
+	mux.HandleFunc("POST /v1/chat/completions", openai.NewHandler(log.Default(), redisStore, rateLimiter, balancePrecheck, channelRouter).ChatCompletions)
 
 	srv := &http.Server{
 		Addr:              addr,

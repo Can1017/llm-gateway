@@ -63,6 +63,50 @@ public class UpstreamKeyCryptoService {
         }
     }
 
+    public String decrypt(String encryptedValue) {
+        if (!StringUtils.hasText(encryptedValue)) {
+            throw new AdminException(
+                    HttpStatus.BAD_REQUEST.value(),
+                    "upstream_key_ciphertext_required",
+                    "Encrypted upstream API key is required"
+            );
+        }
+
+        String[] parts = encryptedValue.split(":", 3);
+        if (parts.length != 3 || !CIPHERTEXT_VERSION.equals(parts[0])) {
+            throw new AdminException(
+                    HttpStatus.BAD_REQUEST.value(),
+                    "upstream_key_ciphertext_invalid",
+                    "Encrypted upstream API key format is invalid"
+            );
+        }
+
+        byte[] keyBytes = resolveMasterKey();
+        try {
+            byte[] nonce = Base64.getDecoder().decode(parts[1]);
+            byte[] ciphertext = Base64.getDecoder().decode(parts[2]);
+            Cipher cipher = Cipher.getInstance(CIPHER_ALGORITHM);
+            cipher.init(
+                    Cipher.DECRYPT_MODE,
+                    new SecretKeySpec(keyBytes, KEY_ALGORITHM),
+                    new GCMParameterSpec(GCM_TAG_LENGTH_BITS, nonce)
+            );
+            return new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException ex) {
+            throw new AdminException(
+                    HttpStatus.BAD_REQUEST.value(),
+                    "upstream_key_ciphertext_invalid",
+                    "Encrypted upstream API key format is invalid"
+            );
+        } catch (Exception ex) {
+            throw new AdminException(
+                    HttpStatus.INTERNAL_SERVER_ERROR.value(),
+                    "upstream_key_decrypt_failed",
+                    "Failed to decrypt upstream API key"
+            );
+        }
+    }
+
     private byte[] resolveMasterKey() {
         if (!StringUtils.hasText(base64MasterKey)) {
             throw new AdminException(
