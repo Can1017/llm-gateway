@@ -27,9 +27,10 @@ var (
 )
 
 type Request struct {
-	GatewayModelName string
-	TenantID         int64
-	ForceCanary      bool
+	GatewayModelName  string
+	TenantID          int64
+	ForceCanary       bool
+	ExcludeChannelIDs []int64
 }
 
 type Router struct {
@@ -144,6 +145,9 @@ func (r *Router) rankMappings(
 		if r.circuits != nil && r.circuits.IsOpen(mapping.ChannelID) {
 			continue
 		}
+		if req.isExcluded(mapping.ChannelID) {
+			continue
+		}
 		eligible = append(eligible, mapping)
 	}
 	if len(eligible) == 0 {
@@ -182,6 +186,15 @@ func sortMappingsByWeight(mappings []config.ModelMappingSnapshot) []config.Model
 		}
 	}
 	return sorted
+}
+
+func (req Request) isExcluded(channelID int64) bool {
+	for _, excludedID := range req.ExcludeChannelIDs {
+		if excludedID == channelID {
+			return true
+		}
+	}
+	return false
 }
 
 func mappingEligible(tenantID int64, mapping config.ModelMappingSnapshot) bool {

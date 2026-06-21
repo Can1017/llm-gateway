@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/auth"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/balance"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/proxy/sse"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 )
@@ -24,6 +26,7 @@ type Handler struct {
 	rateLimit       *ratelimit.Limiter
 	balancePrecheck *balance.Precheck
 	channelRouter   *router.Router
+	sseProxy        *sse.Proxy
 }
 
 func NewHandler(
@@ -32,6 +35,7 @@ func NewHandler(
 	rateLimit *ratelimit.Limiter,
 	balancePrecheck *balance.Precheck,
 	channelRouter *router.Router,
+	sseProxy *sse.Proxy,
 ) *Handler {
 	return &Handler{
 		logger:          logger,
@@ -39,6 +43,7 @@ func NewHandler(
 		rateLimit:       rateLimit,
 		balancePrecheck: balancePrecheck,
 		channelRouter:   channelRouter,
+		sseProxy:        sseProxy,
 	}
 }
 
@@ -72,8 +77,12 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	)
 
 	var request chatCompletionRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
-	if err := decoder.Decode(&request); err != nil {
+	bodyBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "Request body must be valid JSON")
+		return
+	}
+	if err := json.Unmarshal(bodyBytes, &request); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "Request body must be valid JSON")
 		return
 	}
@@ -92,6 +101,9 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Auth context is temporarily unavailable")
 		return
 	}
+
+	var route router.ChannelRoute
+	hasRoute := false
 
 	if h.rateLimit != nil {
 		messagesJSONLen := 0
@@ -130,7 +142,6 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.channelRouter != nil {
-		var route router.ChannelRoute
 		ctx, route, err = h.channelRouter.Route(ctx, router.Request{
 			GatewayModelName: request.Model,
 			TenantID:         apiKeyContext.TenantId,
@@ -161,6 +172,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 			route.UpstreamKeyPrefix,
 			route.BaseURL,
 		)
+		hasRoute = true
 	}
 
 	h.logger.Printf(
@@ -171,7 +183,44 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	)
 
 	if request.Stream {
-		writeStreamPlaceholder(w, request.Model)
+		if h.sseProxy == nil || !hasRoute {
+			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Streaming proxy is not available")
+			return
+		}
+
+		stats, err := h.sseProxy.ProxyChatCompletions(ctx, w, r, sse.Input{
+			RouteRequest: router.Request{
+				GatewayModelName: request.Model,
+				TenantID:         apiKeyContext.TenantId,
+				ForceCanary:      strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Canary")), "true"),
+			},
+			InitialRoute: route,
+			Body:         bodyBytes,
+		})
+		if err != nil {
+			if errors.Is(err, sse.ErrClientDisconnected) {
+				return
+			}
+			if errors.Is(err, sse.ErrStreamingUnsupported) {
+				writeOpenAIError(w, http.StatusInternalServerError, "server_error", err.Error())
+				return
+			}
+			h.logger.Printf("gateway sse proxy failed: model=%s err=%v", request.Model, err)
+			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Upstream streaming request failed")
+			return
+		}
+		h.logger.Printf(
+			"gateway sse proxy stats: model=%s channel_id=%d failover=%t ttfb_ms=%d duration_ms=%d total_tokens=%d cache_hit=%d cache_miss=%d cache_write=%d",
+			request.Model,
+			stats.ChannelID,
+			stats.Failover,
+			stats.TTFBMs,
+			stats.DurationMs,
+			stats.TotalTokens,
+			stats.PromptCacheHitTokens,
+			stats.PromptCacheMissTokens,
+			stats.PromptCacheWriteTokens,
+		)
 		return
 	}
 
@@ -227,85 +276,6 @@ type tokenUsage struct {
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
 	TotalTokens      int `json:"total_tokens"`
-}
-
-type streamChunk struct {
-	ID      string         `json:"id"`
-	Object  string         `json:"object"`
-	Created int64          `json:"created"`
-	Model   string         `json:"model"`
-	Choices []streamChoice `json:"choices"`
-}
-
-type streamChoice struct {
-	Index        int         `json:"index"`
-	Delta        streamDelta `json:"delta"`
-	FinishReason *string     `json:"finish_reason"`
-}
-
-type streamDelta struct {
-	Role    string `json:"role,omitempty"`
-	Content string `json:"content,omitempty"`
-}
-
-func writeStreamPlaceholder(w http.ResponseWriter, model string) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeOpenAIError(w, http.StatusInternalServerError, "server_error", "Streaming is not supported by the HTTP server")
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-
-	id := newCompletionID()
-	created := time.Now().Unix()
-	writeSSE(w, streamChunk{
-		ID:      id,
-		Object:  "chat.completion.chunk",
-		Created: created,
-		Model:   model,
-		Choices: []streamChoice{
-			{
-				Index: 0,
-				Delta: streamDelta{
-					Role:    "assistant",
-					Content: "ArkGateway OpenAI-compatible streaming entry is ready.",
-				},
-				FinishReason: nil,
-			},
-		},
-	})
-	flusher.Flush()
-
-	stop := "stop"
-	writeSSE(w, streamChunk{
-		ID:      id,
-		Object:  "chat.completion.chunk",
-		Created: created,
-		Model:   model,
-		Choices: []streamChoice{
-			{
-				Index:        0,
-				Delta:        streamDelta{},
-				FinishReason: &stop,
-			},
-		},
-	})
-	_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	flusher.Flush()
-}
-
-func writeSSE(w http.ResponseWriter, payload any) {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return
-	}
-	_, _ = w.Write([]byte("data: "))
-	_, _ = w.Write(data)
-	_, _ = w.Write([]byte("\n\n"))
 }
 
 func writeOpenAIError(w http.ResponseWriter, status int, code string, message string) {

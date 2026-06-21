@@ -1,0 +1,91 @@
+package sse
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
+)
+
+func resolveChatCompletionsURL(baseURL string) (string, error) {
+	trimmed := strings.TrimSpace(baseURL)
+	if trimmed == "" {
+		return "", fmt.Errorf("upstream base url is empty")
+	}
+	trimmed = strings.TrimRight(trimmed, "/")
+	if strings.HasSuffix(trimmed, "/chat/completions") {
+		return trimmed, nil
+	}
+	return trimmed + "/v1/chat/completions", nil
+}
+
+func buildUpstreamBody(body []byte, upstreamModel string) ([]byte, error) {
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("decode client request body: %w", err)
+	}
+	payload["model"] = upstreamModel
+	payload["stream"] = true
+	return json.Marshal(payload)
+}
+
+func buildUpstreamRequest(
+	ctx context.Context,
+	body []byte,
+	route router.ChannelRoute,
+) (*http.Request, error) {
+	upstreamBody, err := buildUpstreamBody(body, route.UpstreamModelName)
+	if err != nil {
+		return nil, err
+	}
+
+	url, err := resolveChatCompletionsURL(route.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(upstreamBody))
+	if err != nil {
+		return nil, fmt.Errorf("create upstream request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+route.UpstreamKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	return req, nil
+}
+
+func newUpstreamClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DisableCompression: true,
+		},
+	}
+}
+
+func connectContext(parent context.Context, timeoutMs int) (context.Context, context.CancelFunc) {
+	if timeoutMs <= 0 {
+		return parent, func() {}
+	}
+	return context.WithTimeout(parent, time.Duration(timeoutMs)*time.Millisecond)
+}
+
+func readContext(parent context.Context, timeoutMs int) (context.Context, context.CancelFunc) {
+	if timeoutMs <= 0 {
+		return parent, func() {}
+	}
+	return context.WithTimeout(parent, time.Duration(timeoutMs)*time.Millisecond)
+}
+
+func readUpstreamErrorBody(body io.Reader) string {
+	raw, err := io.ReadAll(io.LimitReader(body, 4096))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}

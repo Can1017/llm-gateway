@@ -13,6 +13,7 @@ import (
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/balance"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/openai"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/proxy/sse"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 	"github.com/Always-Swiftie/ArkGateway/gateway/store"
@@ -36,8 +37,14 @@ func main() {
 	mux.HandleFunc("GET /ready", readyHandler)
 	rateLimiter := ratelimit.NewLimiter(redisStore)
 	balancePrecheck := balance.NewPrecheck(redisStore)
-	channelRouter := router.New(redisStore, circuitbreaker.NewRegistry())
-	mux.HandleFunc("POST /v1/chat/completions", openai.NewHandler(log.Default(), redisStore, rateLimiter, balancePrecheck, channelRouter).ChatCompletions)
+	circuitRegistry := circuitbreaker.NewRegistry()
+	channelRouter := router.New(redisStore, circuitRegistry)
+	sseProxy := sse.NewProxy(sse.Options{
+		Router:   channelRouter,
+		Circuits: circuitRegistry,
+		Logger:   log.Default(),
+	})
+	mux.HandleFunc("POST /v1/chat/completions", openai.NewHandler(log.Default(), redisStore, rateLimiter, balancePrecheck, channelRouter, sseProxy).ChatCompletions)
 
 	srv := &http.Server{
 		Addr:              addr,
