@@ -9,14 +9,35 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/balance"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/openai"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
+	"github.com/Always-Swiftie/ArkGateway/gateway/store"
 )
 
 func main() {
 	addr := envOrDefault("GATEWAY_ADDR", ":8080")
 
+	redisStore, err := store.NewRedisFromEnv()
+	if err != nil {
+		log.Fatalf("redis store: %v", err)
+	}
+	defer func() {
+		if err := redisStore.Close(); err != nil {
+			log.Printf("redis close: %v", err)
+		}
+	}()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", healthHandler)
 	mux.HandleFunc("GET /ready", readyHandler)
+	rateLimiter := ratelimit.NewLimiter(redisStore)
+	balancePrecheck := balance.NewPrecheck(redisStore)
+	channelRouter := router.New(redisStore, circuitbreaker.NewRegistry())
+	mux.HandleFunc("POST /v1/chat/completions", openai.NewHandler(log.Default(), redisStore, rateLimiter, balancePrecheck, channelRouter).ChatCompletions)
 
 	srv := &http.Server{
 		Addr:              addr,
