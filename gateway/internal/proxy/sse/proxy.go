@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 )
 
@@ -21,6 +20,8 @@ var (
 	ErrClientDisconnected   = errors.New("client disconnected")
 	ErrFailoverExhausted    = errors.New("upstream failover exhausted")
 	ErrUpstreamUnavailable  = errors.New("upstream unavailable")
+	// ErrStreamStarted means response headers were already sent to the client.
+	ErrStreamStarted = errors.New("upstream stream already started")
 )
 
 type Proxy struct {
@@ -54,72 +55,25 @@ func (p *Proxy) ProxyChatCompletions(
 		return nil, ErrStreamingUnsupported
 	}
 
-	excluded := make([]int64, 0, 2)
-	stats := &Stats{
-		PrimaryChannelID: input.InitialRoute.ChannelID,
-	}
-	startedAt := time.Now()
-	useInitialRoute := input.InitialRoute.ChannelID > 0
+	return p.failoverLoop(ctx, w, r, input, func(
+		attemptCtx context.Context,
+		writer http.ResponseWriter,
+		request *http.Request,
+		body []byte,
+		route router.ChannelRoute,
+		_ http.Flusher,
+	) (*attemptStats, error) {
+		return p.streamOnce(attemptCtx, writer, request, flusher, body, route)
+	}, "sse proxy completed: channel_id=%d failover=%t attempts=%d ttfb_ms=%d duration_ms=%d")
+}
 
-	for attempt := 0; attempt < 8; attempt++ {
-		route, err := p.resolveRoute(ctx, input, excluded, useInitialRoute)
-		if err != nil {
-			return nil, err
-		}
-		useInitialRoute = false
-		stats.AttemptCount = attempt + 1
-		if attempt > 0 {
-			stats.Failover = true
-		}
-
-		attemptStats, err := p.streamOnce(ctx, w, r, flusher, input.Body, route)
-		if err == nil {
-			stats.ChannelID = route.ChannelID
-			stats.TTFBMs = attemptStats.TTFBMs
-			stats.DurationMs = time.Since(startedAt).Milliseconds()
-			stats.applyAttemptStats(attemptStats)
-			stats.UpstreamStatusCode = attemptStats.UpstreamStatusCode
-			if p.circuits != nil {
-				p.circuits.OnUpstreamSuccess(route.ChannelID)
-			}
-			p.logger.Printf(
-				"sse proxy completed: channel_id=%d failover=%t attempts=%d ttfb_ms=%d duration_ms=%d",
-				stats.ChannelID,
-				stats.Failover,
-				stats.AttemptCount,
-				stats.TTFBMs,
-				stats.DurationMs,
-			)
-			return stats, nil
-		}
-
-		if errors.Is(err, ErrClientDisconnected) {
-			return nil, err
-		}
-		if !isFailoverEligible(err) {
-			return nil, err
-		}
-
-		excluded = append(excluded, route.ChannelID)
-		if p.circuits != nil {
-			reason := circuitbreaker.FailureUpstreamStream
-			if errors.Is(err, ErrFirstChunkTimeout) {
-				reason = circuitbreaker.FailureFirstChunkTimeout
-			} else if errors.Is(err, ErrUpstreamUnavailable) {
-				reason = circuitbreaker.FailureUpstreamHTTP
-			}
-			p.circuits.OnUpstreamFailure(route.ChannelID, reason)
-		}
-		p.logger.Printf(
-			"sse proxy failover: model=%s failed_channel_id=%d reason=%v excluded=%v",
-			input.RouteRequest.GatewayModelName,
-			route.ChannelID,
-			err,
-			excluded,
-		)
-	}
-
-	return nil, ErrFailoverExhausted
+func (p *Proxy) ProxySyncChatCompletions(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	input Input,
+) (*Stats, error) {
+	return p.failoverLoop(ctx, w, r, input, p.syncOnce, "sync proxy completed: channel_id=%d failover=%t attempts=%d ttfb_ms=%d duration_ms=%d")
 }
 
 func (p *Proxy) resolveRoute(
@@ -172,15 +126,12 @@ func (p *Proxy) streamOnce(
 		}
 	}()
 
-	connectCtx, cancelConnect := connectContext(attemptCtx, route.ConnectTimeoutMs)
-	defer cancelConnect()
-
-	upstreamReq, err := buildUpstreamRequest(connectCtx, body, route)
+	upstreamReq, err := buildUpstreamRequest(attemptCtx, body, route, true)
 	if err != nil {
 		return nil, err
 	}
 
-	upstreamResp, err := p.client.Do(upstreamReq)
+	upstreamResp, err := doUpstreamWithConnectTimeout(p.client, upstreamReq, route.ConnectTimeoutMs)
 	if err != nil {
 		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
 			return nil, ErrClientDisconnected
@@ -197,8 +148,8 @@ func (p *Proxy) streamOnce(
 		return nil, fmt.Errorf("%w: status=%d", ErrUpstreamUnavailable, upstreamResp.StatusCode)
 	}
 
-	readCtx, cancelRead := readContext(attemptCtx, route.ReadTimeoutMs)
-	defer cancelRead()
+	firstChunkCtx, cancelFirstChunk := firstChunkContext(attemptCtx, route.FirstChunkTimeoutMs)
+	defer cancelFirstChunk()
 
 	reader := bufio.NewReader(upstreamResp.Body)
 	firstLineCh := make(chan lineResult, 1)
@@ -206,23 +157,18 @@ func (p *Proxy) streamOnce(
 		line, readErr := reader.ReadString('\n')
 		select {
 		case firstLineCh <- lineResult{line: line, err: readErr}:
-		case <-readCtx.Done():
+		case <-firstChunkCtx.Done():
 		}
 	}()
-
-	firstChunkTimer := time.NewTimer(time.Duration(route.FirstChunkTimeoutMs) * time.Millisecond)
-	defer firstChunkTimer.Stop()
 
 	stats := &attemptStats{UpstreamStatusCode: upstreamResp.StatusCode}
 	probeStartedAt := time.Now()
 
 	select {
-	case <-readCtx.Done():
+	case <-firstChunkCtx.Done():
 		if r.Context().Err() != nil {
 			return nil, ErrClientDisconnected
 		}
-		return nil, ErrFirstChunkTimeout
-	case <-firstChunkTimer.C:
 		return nil, ErrFirstChunkTimeout
 	case result := <-firstLineCh:
 		if result.err != nil {
@@ -251,11 +197,11 @@ func (p *Proxy) streamOnce(
 			return stats, nil
 		}
 
-		if err := forwardRemainingLines(readCtx, w, flusher, reader, stats); err != nil {
+		if err := forwardRemainingLines(attemptCtx, w, flusher, reader, stats); err != nil {
 			if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
 				return nil, ErrClientDisconnected
 			}
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", ErrStreamStarted, err)
 		}
 		return stats, nil
 	}

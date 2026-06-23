@@ -33,6 +33,16 @@ func TestBuildUpstreamBodyRewritesModel(t *testing.T) {
 	if !strings.Contains(string(body), `"model":"deepseek-v4-flash"`) {
 		t.Fatalf("body = %s", body)
 	}
+	if !strings.Contains(string(body), `"stream":false`) {
+		t.Fatalf("body = %s", body)
+	}
+}
+
+func TestBuildUpstreamBodyDefaultsStreamToTrue(t *testing.T) {
+	body, err := buildUpstreamBody([]byte(`{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}]}`), "deepseek-v4-flash")
+	if err != nil {
+		t.Fatalf("buildUpstreamBody: %v", err)
+	}
 	if !strings.Contains(string(body), `"stream":true`) {
 		t.Fatalf("body = %s", body)
 	}
@@ -81,6 +91,58 @@ func TestProxyChatCompletionsForwardsSSE(t *testing.T) {
 	}
 	if !strings.Contains(recorder.Body.String(), "data: [DONE]") {
 		t.Fatalf("body = %q", recorder.Body.String())
+	}
+}
+
+func TestProxyStreamingIgnoresReadTimeoutAfterFirstChunk(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		chunks := []string{
+			"data: {\"choices\":[{\"delta\":{\"content\":\"1\"}}]}\n\n",
+			"data: {\"choices\":[{\"delta\":{\"content\":\"2\"}}]}\n\n",
+			"data: {\"choices\":[{\"delta\":{\"content\":\"3\"}}]}\n\n",
+			"data: [DONE]\n\n",
+		}
+		for i, chunk := range chunks {
+			if i > 0 {
+				time.Sleep(200 * time.Millisecond)
+			}
+			_, _ = io.WriteString(w, chunk)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	proxy := NewProxy(Options{Logger: noopLogger{}})
+	recorder := httptest.NewRecorder()
+
+	stats, err := proxy.ProxyChatCompletions(context.Background(), recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), Input{
+		InitialRoute: router.ChannelRoute{
+			ChannelID:           2,
+			BaseURL:             upstream.URL,
+			UpstreamKey:         "sk-upstream",
+			UpstreamModelName:   "deepseek-v4-flash",
+			FirstChunkTimeoutMs: 3000,
+			ConnectTimeoutMs:    3000,
+			ReadTimeoutMs:       300,
+		},
+		Body: []byte(`{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}],"stream":true}`),
+	})
+	if err != nil {
+		t.Fatalf("ProxyChatCompletions: %v", err)
+	}
+	if stats.TotalTokens != 0 && !strings.Contains(recorder.Body.String(), "data: [DONE]") {
+		t.Fatalf("body = %q", recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "data: [DONE]") {
+		t.Fatalf("stream ended early, body = %q", recorder.Body.String())
 	}
 }
 

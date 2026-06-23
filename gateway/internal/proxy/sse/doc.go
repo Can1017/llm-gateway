@@ -1,2 +1,3 @@
-// Package sse proxies upstream LLM SSE streams with first-chunk probe and line-based flush.
+// Package sse proxies upstream chat completion requests in streaming and non-streaming modes,
+// sharing failover routing, first-chunk probing (stream), and usage extraction.
 package sse

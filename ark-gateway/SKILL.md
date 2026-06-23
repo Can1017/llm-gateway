@@ -57,6 +57,10 @@ Auth → RateLimit → BalancePrecheck → Router/Canary → CircuitBreaker → 
 
 ### SSE proxy invariants
 
+Proxy architecture: **shared `failoverLoop` + two attempt functions** (`streamOnce` / `syncOnce`).
+
+**Streaming (`streamOnce`):**
+
 - Use line-based SSE read (`ReadString('\n')`), not blind `io.Copy`.
 - Call `http.Flusher.Flush()` after each chunk write.
 - Set `DisableCompression: true` on upstream HTTP transport.
@@ -65,12 +69,29 @@ Auth → RateLimit → BalancePrecheck → Router/Canary → CircuitBreaker → 
 - Main goroutine: read upstream → write downstream → light stats only.
 - Token counting / billing assembly: separate goroutine or post-stream, never block flush.
 
+**Non-streaming (`syncOnce`):**
+
+- Use `io.ReadAll` to read the complete upstream response body (non-streaming LLM APIs return a single JSON object).
+- `stream` field in upstream request body is **transparent from the client** (do NOT force `true`).
+- `Accept: application/json` header (not `text/event-stream`).
+- Proxy upstream `Content-Type` and HTTP status code to the client.
+- Extract token `usage` from the complete JSON response body (not from SSE `data:` lines).
+
 ### Failover invariants
 
+**Streaming requests:**
 - **Only first-chunk timeout** triggers seamless failover in Alpha.
 - Flow: close current upstream → pick next CLOSED channel → re-probe → then start client SSE.
 - Do **not** retry same upstream with full timeout again.
 - Do **not** promise mid-stream seamless resume in Alpha (content already sent is irreversible).
+
+**Non-streaming requests:**
+- **HTTP 4xx/5xx, TCP connection failure, or read timeout** triggers failover.
+- Flow: close current upstream → pick next CLOSED channel → retry with new upstream.
+- Upstream response is fully read before proxying to client — no partial content risk.
+
+**Both modes:**
+- Shared `failoverLoop`: resolveRoute (with exclude list) → try (streamOnce / syncOnce) → circuit callback → up to 8 attempts.
 - Log failover to console + `failover_events`; annotate `request_logs` with `upstream_source` and `failover`.
 
 ### Circuit breaker

@@ -1,15 +1,12 @@
 package openai
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/auth"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/balance"
@@ -182,23 +179,29 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		len(request.Messages),
 	)
 
-	if request.Stream {
-		if h.sseProxy == nil || !hasRoute {
-			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Streaming proxy is not available")
-			return
-		}
+	if h.sseProxy == nil || !hasRoute {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Upstream proxy is not available")
+		return
+	}
 
-		stats, err := h.sseProxy.ProxyChatCompletions(ctx, w, r, sse.Input{
-			RouteRequest: router.Request{
-				GatewayModelName: request.Model,
-				TenantID:         apiKeyContext.TenantId,
-				ForceCanary:      strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Canary")), "true"),
-			},
-			InitialRoute: route,
-			Body:         bodyBytes,
-		})
+	proxyInput := sse.Input{
+		RouteRequest: router.Request{
+			GatewayModelName: request.Model,
+			TenantID:         apiKeyContext.TenantId,
+			ForceCanary:      strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Canary")), "true"),
+		},
+		InitialRoute: route,
+		Body:         bodyBytes,
+	}
+
+	if request.Stream {
+		stats, err := h.sseProxy.ProxyChatCompletions(ctx, w, r, proxyInput)
 		if err != nil {
 			if errors.Is(err, sse.ErrClientDisconnected) {
+				return
+			}
+			if errors.Is(err, sse.ErrStreamStarted) {
+				h.logger.Printf("gateway sse proxy interrupted after stream started: model=%s err=%v", request.Model, err)
 				return
 			}
 			if errors.Is(err, sse.ErrStreamingUnsupported) {
@@ -224,23 +227,27 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, chatCompletionResponse{
-		ID:      newCompletionID(),
-		Object:  "chat.completion",
-		Created: time.Now().Unix(),
-		Model:   request.Model,
-		Choices: []chatCompletionChoice{
-			{
-				Index: 0,
-				Message: chatMessage{
-					Role:    "assistant",
-					Content: "ArkGateway OpenAI-compatible entry is ready. Upstream routing will be attached in a later day.",
-				},
-				FinishReason: "stop",
-			},
-		},
-		Usage: tokenUsage{},
-	})
+	stats, err := h.sseProxy.ProxySyncChatCompletions(ctx, w, r, proxyInput)
+	if err != nil {
+		if errors.Is(err, sse.ErrClientDisconnected) {
+			return
+		}
+		h.logger.Printf("gateway sync proxy failed: model=%s err=%v", request.Model, err)
+		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Upstream request failed")
+		return
+	}
+	h.logger.Printf(
+		"gateway sync proxy stats: model=%s channel_id=%d failover=%t duration_ms=%d total_tokens=%d cache_hit=%d cache_miss=%d cache_write=%d",
+		request.Model,
+		stats.ChannelID,
+		stats.Failover,
+		stats.DurationMs,
+		stats.TotalTokens,
+		stats.PromptCacheHitTokens,
+		stats.PromptCacheMissTokens,
+		stats.PromptCacheWriteTokens,
+	)
+	return
 }
 
 type openAIErrorResponse struct {
@@ -250,32 +257,6 @@ type openAIErrorResponse struct {
 type openAIError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
-}
-
-type chatCompletionResponse struct {
-	ID      string                 `json:"id"`
-	Object  string                 `json:"object"`
-	Created int64                  `json:"created"`
-	Model   string                 `json:"model"`
-	Choices []chatCompletionChoice `json:"choices"`
-	Usage   tokenUsage             `json:"usage"`
-}
-
-type chatCompletionChoice struct {
-	Index        int         `json:"index"`
-	Message      chatMessage `json:"message"`
-	FinishReason string      `json:"finish_reason"`
-}
-
-type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
-type tokenUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
 }
 
 func writeOpenAIError(w http.ResponseWriter, status int, code string, message string) {
@@ -291,12 +272,4 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
-}
-
-func newCompletionID() string {
-	var randomBytes [8]byte
-	if _, err := rand.Read(randomBytes[:]); err != nil {
-		return "chatcmpl-" + time.Now().Format("20060102150405")
-	}
-	return "chatcmpl-" + hex.EncodeToString(randomBytes[:])
 }

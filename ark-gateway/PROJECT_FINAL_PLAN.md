@@ -395,14 +395,46 @@ CLOSED -> OPEN -> HALF_OPEN -> CLOSED
 
 #### SSE Proxy
 
-核心原则：
+Proxy 采用 **共享 Failover Loop + 双模式单次尝试** 的架构，流式和非流式请求共用同一套 `failoverLoop`（路由重选、排除已失败渠道、熔断回调），仅"单次上游调用"的实现不同。
+
+```text
+┌── failoverLoop ──────────────┐
+│  for attempt < 8:            │
+│    resolveRoute(excluded)    │  ← 共用：初始路由 + 回源重选 + 排除
+│    try(route)                │  ← 注入：streamOnce 或 syncOnce
+│    if OK → circuit.success   │
+│    if failoverEligible:      │
+│      excluded += channelID   │
+│      circuit.failure         │
+│      continue                │
+│    else → return error       │
+└──────────────────────────────┘
+```
+
+**Streaming mode (`streamOnce`)**：核心原则不变——
 
 - 不使用 `io.Copy` 盲转。
 - 使用 `bufio.Reader.ReadString('\n')` 按 SSE 行处理。
 - 每写一行立即 `Flush`。
-- 首包到达前不向客户端写响应。
-- 首包超时时可安全切换上游。
+- `DisableCompression: true` 在上游 HTTP transport。
+- 首包到达前不向客户端写响应（不设 `WriteHeader(200)`）。
+- 首包超时时可安全切换上游（`firstChunkTimer` 触发 → `ErrFirstChunkTimeout` → failover）。
 - 一旦已向客户端发送 chunk，中途断流不做简单重放。
+
+**Non-streaming mode (`syncOnce`)**：
+
+非流式请求的上游在生成**全部内容后才返回完整 JSON 响应**，不存在"首包"概念。因此非流式模式采用不同的探测策略：
+
+- `buildUpstreamBody` 中 `stream` 字段从用户原始请求透传（而不是强制 `true`）。
+- `Accept: application/json` 替代 `text/event-stream`。
+- 使用 `io.ReadAll` 读取上游完整响应体。
+- Failover 触发条件（满足任一即切换上游并排除当前渠道）：
+  - **HTTP 4xx/5xx**：上游返回错误状态码 → `ErrUpstreamUnavailable`
+  - **连接失败**：TCP 握手失败或 DNS 解析失败 → `ErrUpstreamUnavailable`
+  - **Read Timeout**：在 `ReadTimeoutMs` 内未完成读取 → `ErrUpstreamUnavailable`
+- 成功后从完整 JSON 响应体中解析 `usage` 字段提取 token 统计。
+- 代理上游的 `Content-Type` 和 HTTP 状态码到客户端。
+- 流式和非流式的 `failoverLoop` 完全相同：路由重选、8 次尝试上限、排除列表、熔断回调——全部复用。
 
 ### 4.4 Java Control Admin
 
@@ -591,7 +623,9 @@ SSE 转发时，主 goroutine 只负责读上游、写下游、记录轻量统�
 
 这样即使 Kafka 或 Billing Engine 短暂抖动，也不会直接拖慢每个 chunk 的下发。
 
-### 6.4 首包超时优先 Failover，不同源重试
+### 6.4 首包超时优先 Failover（流式）/ HTTP 错误优先 Failover（非流式），不同源重试
+
+**流式请求：**
 
 首包超时说明当前上游已经在时延或可用性上不满足要求。默认策略应是：
 
@@ -600,6 +634,16 @@ SSE 转发时，主 goroutine 只负责读上游、写下游、记录轻量统�
 ```
 
 不建议对同一源做同等时长重试，否则用户等待时间会成倍增加。
+
+**非流式请求：**
+
+非流式上游在生成全部内容后才返回完整 JSON 响应，Gateway 只能监测以下异常并触发换源：
+
+- HTTP 4xx/5xx 错误码
+- TCP 连接失败 / DNS 解析失败
+- Read Timeout（在配置的 `readTimeoutMs` 内未完成读取）
+
+流式和非流式的 failover 循环完全共用同一套 `failoverLoop`——路由重选、排除已失败渠道、8 次尝试上限、熔断回调——仅"单次上游调用"的实现不同（`streamOnce` vs `syncOnce`）。
 
 ### 6.5 中途断流不作为第一阶段无感续写目标
 

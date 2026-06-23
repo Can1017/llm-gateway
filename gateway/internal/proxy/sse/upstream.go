@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -31,7 +32,9 @@ func buildUpstreamBody(body []byte, upstreamModel string) ([]byte, error) {
 		return nil, fmt.Errorf("decode client request body: %w", err)
 	}
 	payload["model"] = upstreamModel
-	payload["stream"] = true
+	if _, ok := payload["stream"]; !ok {
+		payload["stream"] = true
+	}
 	return json.Marshal(payload)
 }
 
@@ -39,6 +42,7 @@ func buildUpstreamRequest(
 	ctx context.Context,
 	body []byte,
 	route router.ChannelRoute,
+	streaming bool,
 ) (*http.Request, error) {
 	upstreamBody, err := buildUpstreamBody(body, route.UpstreamModelName)
 	if err != nil {
@@ -56,7 +60,11 @@ func buildUpstreamRequest(
 	}
 	req.Header.Set("Authorization", "Bearer "+route.UpstreamKey)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
+	if streaming {
+		req.Header.Set("Accept", "text/event-stream")
+	} else {
+		req.Header.Set("Accept", "application/json")
+	}
 	return req, nil
 }
 
@@ -80,6 +88,31 @@ func readContext(parent context.Context, timeoutMs int) (context.Context, contex
 		return parent, func() {}
 	}
 	return context.WithTimeout(parent, time.Duration(timeoutMs)*time.Millisecond)
+}
+
+func firstChunkContext(parent context.Context, timeoutMs int) (context.Context, context.CancelFunc) {
+	if timeoutMs <= 0 {
+		return parent, func() {}
+	}
+	return context.WithTimeout(parent, time.Duration(timeoutMs)*time.Millisecond)
+}
+
+func doUpstreamWithConnectTimeout(client *http.Client, req *http.Request, connectTimeoutMs int) (*http.Response, error) {
+	if connectTimeoutMs <= 0 {
+		return client.Do(req)
+	}
+
+	dialer := &net.Dialer{Timeout: time.Duration(connectTimeoutMs) * time.Millisecond}
+	upstreamClient := &http.Client{
+		Transport: &http.Transport{
+			DisableCompression: true,
+			DialContext:        dialer.DialContext,
+		},
+	}
+	if client != nil {
+		upstreamClient.CheckRedirect = client.CheckRedirect
+	}
+	return upstreamClient.Do(req)
 }
 
 func readUpstreamErrorBody(body io.Reader) string {
