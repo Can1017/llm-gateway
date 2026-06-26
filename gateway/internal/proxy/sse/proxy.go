@@ -6,11 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 )
 
@@ -28,13 +28,13 @@ type Proxy struct {
 	client   *http.Client
 	router   *router.Router
 	circuits circuitObserver
-	logger   logger
+	logger   requestLogger
 }
 
 func NewProxy(opts Options) *Proxy {
 	lg := opts.Logger
 	if lg == nil {
-		lg = log.Default()
+		lg = observability.NopLogger()
 	}
 	return &Proxy{
 		client:   newUpstreamClient(),
@@ -64,7 +64,7 @@ func (p *Proxy) ProxyChatCompletions(
 		_ http.Flusher,
 	) (*attemptStats, error) {
 		return p.streamOnce(attemptCtx, writer, request, flusher, body, route)
-	}, "sse proxy completed: channel_id=%d failover=%t attempts=%d ttfb_ms=%d duration_ms=%d")
+	}, true)
 }
 
 func (p *Proxy) ProxySyncChatCompletions(
@@ -73,7 +73,7 @@ func (p *Proxy) ProxySyncChatCompletions(
 	r *http.Request,
 	input Input,
 ) (*Stats, error) {
-	return p.failoverLoop(ctx, w, r, input, p.syncOnce, "sync proxy completed: channel_id=%d failover=%t attempts=%d ttfb_ms=%d duration_ms=%d")
+	return p.failoverLoop(ctx, w, r, input, p.syncOnce, false)
 }
 
 func (p *Proxy) resolveRoute(

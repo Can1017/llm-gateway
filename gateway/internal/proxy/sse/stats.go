@@ -1,7 +1,11 @@
 package sse
 
 import (
+	"context"
+	"log/slog"
+
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 )
 
@@ -30,7 +34,7 @@ type Input struct {
 type Options struct {
 	Router   *router.Router
 	Circuits circuitObserver
-	Logger   logger
+	Logger   *observability.Logger
 }
 
 type circuitObserver interface {
@@ -38,6 +42,7 @@ type circuitObserver interface {
 	OnUpstreamFailure(channelID int64, reason circuitbreaker.FailureReason)
 }
 
-type logger interface {
-	Printf(format string, args ...any)
+type requestLogger interface {
+	Info(ctx context.Context, stage, msg string, attrs ...slog.Attr)
+	Warn(ctx context.Context, stage, msg string, attrs ...slog.Attr)
 }

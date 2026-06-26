@@ -935,6 +935,300 @@ gateway/
 
 ---
 
+## Phase 2：双轨制模型路由与自适应一致性哈希
+
+> Phase 1（§7）完成后，Gateway 的鉴权、限流、路由、熔断、Failover 流水线已可支持单模型路由。  
+> Phase 2 的目标是将平台从"1:1 模型转发"升级为 **具名模型 + 能力模型双轨入口**，并引入 **自适应一致性哈希路由** 以最大化上游 Prompt Caching 红利。
+
+---
+
+### 1. 设计动机与场景分析
+
+在真实的企业 MaaS 落地中，上层应用和 Agent 对大模型的需求呈现两极分化：
+
+| 维度 | 高端推理 | 低端/批量任务 |
+|---|---|---|
+| **使用方** | Planner、核心推理、A/B 实验 | 分类、摘要、改写、标签、知识向量化、IDE 辅助 |
+| **模型指定方式** | 显式指定物理模型名（如 `qwen-2.5-72b-instruct`） | 面向能力标签（如 `"coding-standard"`、`"text-budget"`） |
+| **路由策略** | 固定映射，不做自动切换 | 平台自主决策流量分配、渠道切换、供应商替换 |
+| **缓存亲和性** | 低（Debug 面板每次不同 prompt） | **极高**（Agent 的 system prompt + tools schema 固定且体积庞大） |
+| **对故障的容忍度** | 低（需指定模型处理复杂推理） | 高（任何同类模型都可替代） |
+
+传统 Gateway 对这两种场景的模式都是 1:1 转发——模型名匹配 → 查映射 → 转发。这有两个问题：
+
+1. **无法赋能平台运营**：架构组无法在用户无感知的情况下做 FinOps（将高价闭源模型替换为自建集群）
+2. **破坏上游 Prompt Caching**：轮询或随机路由导致相同 Agent 的请求散落到不同上游节点，缓存命中率极低
+
+---
+
+### 2. 双轨模型入口设计
+
+#### 2.1 具名模型入口 (Named Models)
+
+**行为**：下游调用者显式指定物理模型名称（如 `"qwen-2.5-72b-instruct"`）。Gateway 执行凭证重写 → 透明转发 → 审计。如渠道不可用，Failover 时仍在映射表中查找下一候选渠道。
+
+**适用**：特权 Key 的开发调试、Agent Planner、平台 Benchmark。
+
+**开放限制**：仅对 Admin 授权的特权 API Key 开放。
+
+#### 2.2 能力模型入口 (Capability Abstractions)
+
+**行为**：下游调用者面向能力标签发起请求（如 `"coding-standard"`）。Gateway 的 Router 从一组物理渠道中按自适应一致性哈希选择最优节点，具体路由坍缩对调用方完全黑箱。
+
+**适用**：分类、摘要、改写、标签提取、知识向量化、常规多轮 Chatbot。
+
+**核心价值**：赋予平台运营方绝对的流量调配权与 FinOps 空间。可在用户零感知的前提下将底层渠道从高价闭源全量切替为高性价比的自建/开源集群。
+
+#### 2.3 数据模型变更
+
+**`model_mapping` 表增加 `model_type` 字段：**
+
+```sql
+ALTER TABLE `model_mapping`
+  ADD COLUMN `model_type` VARCHAR(16) NOT NULL DEFAULT 'NAMED'
+    COMMENT 'NAMED (explicit model) or CAPABILITY (virtual capability label)'
+    AFTER `gateway_model_name`;
+```
+
+- `NAMED`：`gateway_model_name` 是一个具体的物理模型名，映射到 1-2 个上游渠道（主备）
+- `CAPABILITY`：`gateway_model_name` 是一个能力标签，映射到多个上游渠道（>2），Router 用一致性哈希选择目标
+
+**`api_key` 表增加 `model_access_tier` 字段：**
+
+```sql
+ALTER TABLE `api_key`
+  ADD COLUMN `model_access_tier` VARCHAR(16) NOT NULL DEFAULT 'CAPABILITY_ONLY'
+    COMMENT 'NAMED_AND_CAPABILITY (privileged), CAPABILITY_ONLY (standard)'
+    AFTER `allowed_models`;
+```
+
+Handler 在解析请求后校验：如果请求的 model 是具名模型且 Key 的 tier 是 `CAPABILITY_ONLY`，直接返回 403。
+
+---
+
+### 3. 自适应一致性哈希路由
+
+#### 3.1 问题陈述
+
+在能力模型模式下，一个虚拟标签（如 `"text-budget"`）背后对应 N 个物理渠道。若采用传统加权随机路由，同一个 Agent 的连续请求会随机散落到不同上游节点，**上游 GPU 显存级的 Prompt Caching 完全失效**——每次请求都要重新计算 system prompt 和 tools schema 的 KV cache。
+
+#### 3.2 哈希键提取策略
+
+Gateway 在 Filter 链中，**在路由选择之前**，以零拷贝原则从请求上下文中提取 Hash Key。采用双轨组合策略：
+
+**策略 A — 多维复合租户键（优先）**：
+
+检测 HTTP 头部是否包含多智能体上下文标识（如 `X-Agent-Id`、`X-Session-Id`）。若存在，直接拼接：
+
+```
+hashKey = SHA256(tenantId + ":" + agentId + ":" + sessionId)
+```
+
+这确保同一租户内同一 Agent 会话的所有请求锚定在同一物理节点。
+
+**策略 B — 静态前缀固化法（回退）**：
+
+若 HTTP 头部无 Agent 上下文，则从请求 Body 中提取 `system` 消息的 `content` 字段和 `tools` 定义的 JSON 字符串，拼接后计算哈希：
+
+```
+hashKey = SHA256(truncate(systemPrompt, 4096) + ":" + truncate(toolsJSON, 4096))
+```
+
+Agent 的 system prompt 和 tools schema 极其固定且体积庞大（通常 2-8KB），将其作为哈希输入天然实现了相同 Agent 请求的聚合。`truncate` 截断确保哈希计算的 CPU 开销恒定（不随 body 大小线性增长）。
+
+**性能约束**：Body 中提取 system prompt 不能做完整 JSON 解析。使用轻量级字符串扫描——从 `"role":"system"` 开始定位 `"content"` 字段，最多读取 4096 字节即停止。
+
+#### 3.3 哈希环路由算法
+
+```text
+┌─────────────────────────────────────────────────┐
+│            Consistent Hash Ring                   │
+│                                                   │
+│   hash(channel-1, vnode-0) ──► ●                  │
+│   hash(channel-1, vnode-1) ──► ●                  │
+│   hash(channel-1, vnode-2) ──► ●                  │
+│                              ...                  │
+│   hash(channel-2, vnode-0) ──► ●                  │
+│                              ...                  │
+│                                                   │
+│   hash(key) = H ───────────► clockwise(H) → node  │
+└─────────────────────────────────────────────────┘
+```
+
+**参数**：
+
+- 每个物理渠道在环上映射 150 个虚拟节点（vnodes），平衡分布
+- 哈希函数：FNV-1a（比 SHA-256 快 100 倍，分布均匀性对路由足够）
+- 环使用 Sorted Map（`[]ringNode` + `sort.Search`）实现 O(log N) 查找
+
+**路由流程**：
+
+```
+1. 计算 hashKey = extractHashKey(request)
+2. 计算 hashPoint = fnv1a(hashKey)
+3. 环上顺时针查找 >= hashPoint 的第一个虚拟节点
+4. 解析虚拟节点 → 物理 channelId
+5. 检查 channelId 是否熔断(OPEN) 或 在排除列表中
+6. 可用 → 选择该渠道
+7. 不可用 → 顺时针步进到下一个虚拟节点（自动完成 failover，无需重算哈希）
+```
+
+**顺时针步进的关键价值**：当哈希环上指向的渠道发生 429/504 触发熔断时，Gateway 不需要重算 Hash Key，而是顺着环的方向找到下一个健康的虚拟节点。这保证了：（1）大多数相同 Agent 的请求仍然落在同一个渠道（缓存红利最大化）；（2）仅故障渠道的流量被自动迁移到环上最近的相邻渠道（最小扰动）。
+
+#### 3.4 哈希环的本地化构建
+
+Phase 2 中，每个 Gateway 进程独立构建哈希环——从 Redis 读取 `config:model:mappings:{capabilityName}` 后，按启用的渠道列表本地构建 `ConsistentHashRing`。**不需要跨 Gateway 节点的一致性**——同一 (tenant + agent + session) 组合的请求经过同一哈希函数会映射到同一渠道，无论被哪个 Gateway 进程处理。
+
+---
+
+### 4. Phase 2 实现计划
+
+#### Phase 2.1：数据模型升级（Day 1-2）
+
+```
+□ V006 迁移：model_mapping 增加 model_type 字段
+□ V007 迁移：api_key 增加 model_access_tier 字段
+□ Admin: ModelMapping DTO/Entity 扩展 model_type
+□ Admin: ApiKey DTO/Entity 扩展 model_access_tier
+□ Admin: ApiKeyAuthCacheService 将 model_access_tier 写入 Redis ApiKeyContext
+□ 种子数据更新：增加 CAPABILITY 类型的 model_mapping 示例
+```
+
+#### Phase 2.2：Gateway 权限校验 + 模型类型识别（Day 3-4）
+
+```
+□ auth/ApiKeyContext 增加 ModelAccessTier 字段
+□ Handler: 解析请求后，判断 model 是 NAMED 还是 CAPABILITY：
+  - 具名模型：从 model_mapping 查出映射，model_type=NAMED 才允许
+  - 能力标签：从 model_mapping 查出映射，model_type=CAPABILITY
+  - model_type 不匹配：返回 404 + "model_not_found"
+□ Handler: model_type=NAMED 且 Key 的 model_access_tier != NAMED_AND_CAPABILITY → 403
+□ Gateway: ApiKeyContext JSON 反序列化增加 model_access_tier 字段
+```
+
+#### Phase 2.3：哈希键提取（Day 5-6）
+
+```
+□ 新增: gateway/internal/router/hashkey.go
+  - func ExtractHashKey(r *http.Request, body []byte) string
+  - 策略 A: 检测 X-Agent-Id + X-Session-Id header
+  - 策略 B: 从 body []byte 中零拷贝扫描 system prompt + tools
+  - 扫描实现: bytes.Index 定位 "system" → 向前找 "content" → 读最多 4096 字节
+□ 新增: gateway/internal/router/hashkey_test.go
+  - 基于真实 OpenAI/Anthropic body 样本的测试
+  - 验证相同 Agent 不同消息内容产生相同 hashKey
+  - 验证不同 Agent 产生不同 hashKey
+```
+
+#### Phase 2.4：一致性哈希环（Day 7-9）
+
+```
+□ 新增: gateway/internal/router/hashring.go
+  - 实现 ConsistentHashRing struct
+  - Add(channelID, weight, vnodeCount) 
+  - Get(hashKey) → channelID（顺时针查找）
+  - 内部使用 sort.Search + []ringNode
+  - FNV-1a 哈希实现
+□ 新增: gateway/internal/router/hashring_test.go
+  - 测试节点分布均匀性
+  - 测试单节点故障后流量迁移比例
+  - 测试相同 key 始终命中同一节点
+□ 集成到 Router.Route():
+  - 如果 model_type=CAPABILITY → 构建哈希环 → 查环选渠道
+  - Router.cache 缓存哈希环（同 model 的环不变）
+  - 如果 model_type=NAMED → 走现有加权路由逻辑（不变）
+□ Router.Route() 返回结果增加 ModelType 字段供 Proxy 判断
+```
+
+#### Phase 2.5：顺时针步进 Failover（Day 10-11）
+
+```
+□ HashRing 增加 NextHealthy(startNode, excludedSet, isHealthy) 方法
+  - 从 startNode 顺时针遍历环
+  - 跳过熔断的渠道和已失败的渠道
+  - 遍历一圈未找到健康节点 → 返回错误
+□ failoverLoop 中的 resolveRoute:
+  - 能力模型：每次 failover 时调用 NextHealthy +1 步进
+  - 具名模型：保持现有加权排序 + 逐个 try 逻辑不变
+□ 测试：mock 渠道 0 熔断后，哈希环上相邻渠道 1 接收到原属于渠道 0 的流量
+```
+
+#### Phase 2.6：Admin 能力模型管理（Day 12-13）
+
+```
+□ Admin: 能力模型 CRUD View
+  - 创建 Capability 时，关联多个 NAMED 渠道映射
+  - 可视化哈希环的渠道分布
+  - 调整各个渠道在能力模型中的权重
+□ Admin: ApiKey 管理增加 model_access_tier 字段
+  - 创建/编辑 Key 时可选 NAMED_AND_CAPABILITY 或 CAPABILITY_ONLY
+□ Admin: API Key 列表增加 tier 筛选
+```
+
+#### Phase 2.7：联调与压测（Day 14-16）
+
+```
+□ 端到端测试：CAPABILITY 模型 → 哈希路由 → 相同请求锚定到同一渠道
+□ 压力测试：200 并发 CAPABILITY 请求 → 渠道分布符合权重比例
+□ Failover 测试：mock 主渠道熔断 → 顺时针步进到相邻渠道
+□ 缓存效果验证：连续 100 次相同 Agent 请求 → 99% 命中同一渠道
+□ 性能基准：hash key 提取 + 哈希环查找 P99 < 50μs
+```
+
+---
+
+### 5. 关键设计决策
+
+#### 5.1 为什么能力模型用一致性哈希，而不是加权随机？
+
+加权随机在 Prompt Caching 场景中**彻底破坏上游缓存**。一个 Agent 的 system prompt 和 tools schema 通常在 2-8KB，对应的 KV Cache 在上游 GPU 显存中。如果连续请求随机散落到 4 个不同渠道，缓存命中率→0%。一致性哈希以相同 Agent → 相同渠道的确定性路由，将缓存命中率推向接近 100%。
+
+#### 5.2 为什么哈希键用 Header + Body 双重策略，而不是仅用 API Key？
+
+仅用 API Key 做哈希键的问题：一个 API Key 可能被多个 Agent 共享（如同一部门的不同 Agent 应用）。不同 Agent 的 system prompt 完全不同，使用同一物理节点的上游缓存会互相驱逐。将 Agent ID + session 或 system prompt 纳入哈希键，确保 Agent 级别的缓存亲和性。
+
+#### 5.3 为什么不用 Redis 存储哈希环，而是本地构建？
+
+Gateway 进程数通常很少（2-4 个），每个进程独立构建完全一致的内存哈希环——因为都是从同一 Redis key 读取相同的渠道列表。本地构建避免了每次请求都访问 Redis 的开销，哈希环查找是纯内存 O(log N)。渠道配置变更时，本地缓存失效后重建即可。
+
+#### 5.4 顺时针步进 Failover 与传统 Failover Loop 的关系
+
+顺时针步进是**能力模型专属的 Failover 策略**，与传统的 failoverLoop 不冲突：
+
+- 具名模型：UseInitialRoute → streamOnce/syncOnce → fail → resolveRoute 回源 Router 重选（现有逻辑不变）
+- 能力模型：hashRing.Get(hashKey) → streamOnce/syncOnce → fail → hashRing.NextHealthy(currentNode) → 顺时针步进
+
+两者的 exclude 列表和 circuit 回调逻辑完全复用。
+
+#### 5.5 能力模型的计费
+
+能力模型的 `billing_event` 中 `model_name` 仍然是 gateway 侧的虚拟能力标签（如 `"text-budget"`），`model_price` 需要新增 (capabilityLabel, channelId) 维度。这样运营方可以精确知道某个能力标签在某个渠道上的单位成本，用 FinOps 数据指导渠道替换决策。
+
+---
+
+### 6. 文件清单
+
+```
+新增:
+  gateway/internal/router/hashkey.go
+  gateway/internal/router/hashkey_test.go
+  gateway/internal/router/hashring.go
+  gateway/internal/router/hashring_test.go
+  docker/mysql/migrations/V006__model_type_column.sql
+  docker/mysql/migrations/V007__model_access_tier.sql
+  admin/src/main/java/com/arkgateway/admin/gateway/CapabilityCacheService.java
+
+修改:
+  gateway/internal/auth/apikey_context.go  (增加 ModelAccessTier)
+  gateway/internal/router/router.go        (增加 modelType 判断 + 哈希路由分支)
+  gateway/internal/proxy/sse/failover_loop.go (能力模型 Failover 增强)
+  gateway/internal/openai/handler.go        (model_type 校验 + tier 校验)
+  admin/*                                  (ModelMapping/ApiKey DTO/Entity 扩展)
+  admin/gateway/ApiKeyAuthCacheService.java (Redis 缓存增加 tier 字段)
+```
+
+---
+
 ## 10. 最终结论
 
 本项目的核心价值不是“再做一个 OpenAI 代理”，而是为企业内部提供一个可治理、可审计、可计费、可高可用的大模型统一入口。

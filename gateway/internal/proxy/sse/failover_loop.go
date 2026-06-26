@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 )
 
@@ -27,7 +29,7 @@ func (p *Proxy) failoverLoop(
 	r *http.Request,
 	input Input,
 	attempt upstreamAttempt,
-	completedLog string,
+	streaming bool,
 ) (*Stats, error) {
 	excluded := make([]int64, 0, 2)
 	stats := &Stats{
@@ -62,14 +64,17 @@ func (p *Proxy) failoverLoop(
 			if p.circuits != nil {
 				p.circuits.OnUpstreamSuccess(route.ChannelID)
 			}
-			p.logger.Printf(
-				completedLog,
-				stats.ChannelID,
-				stats.Failover,
-				stats.AttemptCount,
-				stats.TTFBMs,
-				stats.DurationMs,
-			)
+			if p.logger != nil {
+				p.logger.Info(ctx, observability.StageProxy, "upstream proxy completed",
+					slog.Int64("channel_id", route.ChannelID),
+					slog.Bool("failover", stats.Failover),
+					slog.Int("attempt_count", stats.AttemptCount),
+					slog.Int64("ttfb_ms", stats.TTFBMs),
+					slog.Int64("duration_ms", stats.DurationMs),
+					slog.Bool("streaming", streaming),
+					slog.Int("total_tokens", stats.TotalTokens),
+				)
+			}
 			return stats, nil
 		}
 
@@ -90,13 +95,15 @@ func (p *Proxy) failoverLoop(
 			}
 			p.circuits.OnUpstreamFailure(route.ChannelID, reason)
 		}
-		p.logger.Printf(
-			"proxy failover: model=%s failed_channel_id=%d reason=%v excluded=%v",
-			input.RouteRequest.GatewayModelName,
-			route.ChannelID,
-			err,
-			excluded,
-		)
+		if p.logger != nil {
+			p.logger.Warn(ctx, observability.StageFailover, "upstream attempt failed, retrying",
+				slog.String("model", input.RouteRequest.GatewayModelName),
+				slog.Int64("failed_channel_id", route.ChannelID),
+				slog.String("error", err.Error()),
+				slog.Any("excluded_channel_ids", excluded),
+				slog.Int("attempt", try+1),
+			)
+		}
 	}
 
 	return nil, ErrFailoverExhausted

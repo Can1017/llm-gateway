@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 )
 
@@ -28,7 +29,7 @@ func TestProxySyncChatCompletionsForwardsJSON(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxy := NewProxy(Options{Logger: noopLogger{}})
+	proxy := NewProxy(Options{Logger: observability.NopLogger()})
 	recorder := httptest.NewRecorder()
 
 	stats, err := proxy.ProxySyncChatCompletions(context.Background(), recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), Input{
@@ -90,7 +91,7 @@ func TestProxySyncChatCompletionsFailoverOnHTTPError(t *testing.T) {
 		"config:channel:2":                     string(channel2JSON),
 	}}
 	channelRouter := router.New(loader, nil)
-	proxy := NewProxy(Options{Router: channelRouter, Logger: noopLogger{}})
+	proxy := NewProxy(Options{Router: channelRouter, Logger: observability.NopLogger()})
 	recorder := httptest.NewRecorder()
 
 	stats, err := proxy.ProxySyncChatCompletions(context.Background(), recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), Input{

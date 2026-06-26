@@ -1,15 +1,18 @@
 package openai
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/auth"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/balance"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/billing"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/proxy/sse"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
@@ -18,7 +21,7 @@ import (
 const maxRequestBodyBytes = 8 << 20
 
 type Handler struct {
-	logger          *log.Logger
+	logger          *observability.Logger
 	keyStore        auth.KeyStore
 	rateLimit       *ratelimit.Limiter
 	balancePrecheck *balance.Precheck
@@ -27,13 +30,16 @@ type Handler struct {
 }
 
 func NewHandler(
-	logger *log.Logger,
+	logger *observability.Logger,
 	keyStore auth.KeyStore,
 	rateLimit *ratelimit.Limiter,
 	balancePrecheck *balance.Precheck,
 	channelRouter *router.Router,
 	sseProxy *sse.Proxy,
 ) *Handler {
+	if logger == nil {
+		logger = observability.NopLogger()
+	}
 	return &Handler{
 		logger:          logger,
 		keyStore:        keyStore,
@@ -51,7 +57,11 @@ type chatCompletionRequest struct {
 }
 
 func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
-	ctx, keyDigest, err := auth.AuthenticateGatewayKey(r.Context(), r.Header.Get("Authorization"), h.keyStore)
+	ctx := r.Context()
+	ctx, traceID, requestID := observability.BeginRequest(ctx, r.Header.Get("X-Request-Id"))
+	w.Header().Set("X-Trace-Id", traceID)
+
+	ctx, keyDigest, err := auth.AuthenticateGatewayKey(ctx, r.Header.Get("Authorization"), h.keyStore)
 	if err != nil {
 		if auth.IsUnauthorizedKeyError(err) {
 			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", err.Error())
@@ -61,17 +71,12 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, http.StatusForbidden, "invalid_api_key", err.Error())
 			return
 		}
-		h.logger.Printf("gateway api key auth failed: %v", err)
+		h.logger.Error(ctx, observability.StageAuth, "api key auth failed",
+			slog.String("error", err.Error()),
+		)
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Auth cache is temporarily unavailable")
 		return
 	}
-
-	h.logger.Printf(
-		"gateway api key parsed: key_prefix=%s key_hash=%s redis_key=%s",
-		keyDigest.KeyPrefix,
-		keyDigest.KeyHash,
-		keyDigest.RedisKey,
-	)
 
 	var request chatCompletionRequest
 	bodyBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
@@ -92,12 +97,26 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.logger.Info(ctx, observability.StageEntry, "chat completions request accepted",
+		slog.String("model", request.Model),
+		slog.Bool("stream", request.Stream),
+		slog.Int("message_count", len(request.Messages)),
+		slog.String("request_id", requestID),
+	)
+
 	apiKeyContext, ok := auth.ApiKeyContextFromContext(ctx)
 	if !ok {
-		h.logger.Printf("gateway api key context missing after auth")
+		h.logger.Error(ctx, observability.StageAuth, "api key context missing after auth")
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Auth context is temporarily unavailable")
 		return
 	}
+
+	h.logger.Info(ctx, observability.StageAuth, "api key authenticated",
+		slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
+		slog.Int64("tenant_id", apiKeyContext.TenantId),
+		slog.String("key_prefix", keyDigest.KeyPrefix),
+		slog.String("billing_scope", apiKeyContext.BillingScope),
+	)
 
 	var route router.ChannelRoute
 	hasRoute := false
@@ -107,35 +126,58 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		for _, message := range request.Messages {
 			messagesJSONLen += len(message)
 		}
-		_, err = h.rateLimit.CheckAndDeduct(ctx, apiKeyContext, ratelimit.EstimateRequestTokens(messagesJSONLen))
+		estimatedTokens := ratelimit.EstimateRequestTokens(messagesJSONLen)
+		_, err = h.rateLimit.CheckAndDeduct(ctx, apiKeyContext, estimatedTokens)
 		if err != nil {
 			if errors.Is(err, ratelimit.ErrRateLimitExceeded) {
+				h.logger.Warn(ctx, observability.StageRateLimit, "rate limit exceeded",
+					slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
+					slog.Int("estimated_tokens", estimatedTokens),
+				)
 				w.Header().Set("Retry-After", "60")
 				writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "Rate limit exceeded for this API key")
 				return
 			}
-			h.logger.Printf("gateway rate limit check failed: %v", err)
+			h.logger.Error(ctx, observability.StageRateLimit, "rate limit check failed",
+				slog.String("error", err.Error()),
+			)
 			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Rate limit service is temporarily unavailable")
 			return
 		}
+		h.logger.Info(ctx, observability.StageRateLimit, "rate limit passed",
+			slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
+			slog.Int("estimated_tokens", estimatedTokens),
+		)
 	}
 
 	if h.balancePrecheck != nil {
 		_, err = h.balancePrecheck.Check(ctx, apiKeyContext)
 		if err != nil {
 			if errors.Is(err, balance.ErrInsufficientBalance) {
+				h.logger.Warn(ctx, observability.StageBalance, "insufficient balance",
+					slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
+					slog.Int64("tenant_id", apiKeyContext.TenantId),
+				)
 				writeOpenAIError(w, http.StatusPaymentRequired, "insufficient_balance", "Insufficient balance for this API key")
 				return
 			}
 			if errors.Is(err, balance.ErrInvalidBillingScope) || errors.Is(err, balance.ErrMissingBillingUser) {
-				h.logger.Printf("gateway balance precheck invalid billing context: %v", err)
+				h.logger.Error(ctx, observability.StageBalance, "invalid billing context",
+					slog.String("error", err.Error()),
+				)
 				writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Billing context is temporarily unavailable")
 				return
 			}
-			h.logger.Printf("gateway balance precheck failed: %v", err)
+			h.logger.Error(ctx, observability.StageBalance, "balance precheck failed",
+				slog.String("error", err.Error()),
+			)
 			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Balance service is temporarily unavailable")
 			return
 		}
+		h.logger.Info(ctx, observability.StageBalance, "balance precheck passed",
+			slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
+			slog.String("billing_scope", apiKeyContext.BillingScope),
+		)
 	}
 
 	if h.channelRouter != nil {
@@ -151,33 +193,30 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 			case errors.Is(err, router.ErrNoAvailableChannel),
 				errors.Is(err, router.ErrChannelConfigMissing),
 				errors.Is(err, router.ErrNoEnabledUpstreamKey):
-				h.logger.Printf("gateway channel route unavailable: model=%s err=%v", request.Model, err)
+				h.logger.Warn(ctx, observability.StageRouter, "no upstream channel available",
+					slog.String("model", request.Model),
+					slog.String("error", err.Error()),
+				)
 				writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "No upstream channel is currently available for this model")
 			default:
-				h.logger.Printf("gateway channel route failed: model=%s err=%v", request.Model, err)
+				h.logger.Error(ctx, observability.StageRouter, "channel route failed",
+					slog.String("model", request.Model),
+					slog.String("error", err.Error()),
+				)
 				writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Routing service is temporarily unavailable")
 			}
 			return
 		}
 
-		h.logger.Printf(
-			"gateway channel routed: model=%s channel_id=%d provider=%s upstream_model=%s key_prefix=%s base_url=%s",
-			request.Model,
-			route.ChannelID,
-			route.Provider,
-			route.UpstreamModelName,
-			route.UpstreamKeyPrefix,
-			route.BaseURL,
+		h.logger.Info(ctx, observability.StageRouter, "channel routed",
+			slog.String("model", request.Model),
+			slog.Int64("channel_id", route.ChannelID),
+			slog.String("provider", route.Provider),
+			slog.String("upstream_model", route.UpstreamModelName),
+			slog.String("upstream_key_prefix", route.UpstreamKeyPrefix),
 		)
 		hasRoute = true
 	}
-
-	h.logger.Printf(
-		"openai chat completions entry: model=%s stream=%t message_count=%d",
-		request.Model,
-		request.Stream,
-		len(request.Messages),
-	)
 
 	if h.sseProxy == nil || !hasRoute {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Upstream proxy is not available")
@@ -198,56 +237,63 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		stats, err := h.sseProxy.ProxyChatCompletions(ctx, w, r, proxyInput)
 		if err != nil {
 			if errors.Is(err, sse.ErrClientDisconnected) {
+				h.logger.Info(ctx, observability.StageProxy, "client disconnected during stream")
 				return
 			}
 			if errors.Is(err, sse.ErrStreamStarted) {
-				h.logger.Printf("gateway sse proxy interrupted after stream started: model=%s err=%v", request.Model, err)
+				h.logger.Warn(ctx, observability.StageProxy, "stream interrupted after headers sent",
+					slog.String("model", request.Model),
+					slog.String("error", err.Error()),
+				)
 				return
 			}
 			if errors.Is(err, sse.ErrStreamingUnsupported) {
 				writeOpenAIError(w, http.StatusInternalServerError, "server_error", err.Error())
 				return
 			}
-			h.logger.Printf("gateway sse proxy failed: model=%s err=%v", request.Model, err)
+			h.logger.Error(ctx, observability.StageProxy, "sse proxy failed",
+				slog.String("model", request.Model),
+				slog.String("error", err.Error()),
+			)
 			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Upstream streaming request failed")
 			return
 		}
-		h.logger.Printf(
-			"gateway sse proxy stats: model=%s channel_id=%d failover=%t ttfb_ms=%d duration_ms=%d total_tokens=%d cache_hit=%d cache_miss=%d cache_write=%d",
-			request.Model,
-			stats.ChannelID,
-			stats.Failover,
-			stats.TTFBMs,
-			stats.DurationMs,
-			stats.TotalTokens,
-			stats.PromptCacheHitTokens,
-			stats.PromptCacheMissTokens,
-			stats.PromptCacheWriteTokens,
-		)
+		h.logBillingEvent(ctx, apiKeyContext, request.Model, stats)
 		return
 	}
 
 	stats, err := h.sseProxy.ProxySyncChatCompletions(ctx, w, r, proxyInput)
 	if err != nil {
 		if errors.Is(err, sse.ErrClientDisconnected) {
+			h.logger.Info(ctx, observability.StageProxy, "client disconnected during sync request")
 			return
 		}
-		h.logger.Printf("gateway sync proxy failed: model=%s err=%v", request.Model, err)
+		h.logger.Error(ctx, observability.StageProxy, "sync proxy failed",
+			slog.String("model", request.Model),
+			slog.String("error", err.Error()),
+		)
 		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Upstream request failed")
 		return
 	}
-	h.logger.Printf(
-		"gateway sync proxy stats: model=%s channel_id=%d failover=%t duration_ms=%d total_tokens=%d cache_hit=%d cache_miss=%d cache_write=%d",
-		request.Model,
-		stats.ChannelID,
-		stats.Failover,
-		stats.DurationMs,
-		stats.TotalTokens,
-		stats.PromptCacheHitTokens,
-		stats.PromptCacheMissTokens,
-		stats.PromptCacheWriteTokens,
+	h.logBillingEvent(ctx, apiKeyContext, request.Model, stats)
+}
+
+func (h *Handler) logBillingEvent(ctx context.Context, apiKey auth.ApiKeyContext, model string, stats *sse.Stats) {
+	event := billing.NewEvent(ctx, apiKey, model, stats)
+	h.logger.Info(ctx, observability.StageBilling, "billing event assembled",
+		slog.String("event_id", event.EventID),
+		slog.String("trace_id", event.TraceID),
+		slog.String("request_id", event.RequestID),
+		slog.Int64("api_key_id", event.APIKeyID),
+		slog.Int64("tenant_id", event.TenantID),
+		slog.Int64("channel_id", event.ChannelID),
+		slog.String("model", event.Model),
+		slog.Int("total_tokens", event.TotalTokens),
+		slog.Int("prompt_cache_hit_tokens", event.PromptCacheHitTokens),
+		slog.Int("prompt_cache_miss_tokens", event.PromptCacheMissTokens),
+		slog.Int("prompt_cache_write_tokens", event.PromptCacheWriteTokens),
+		slog.Bool("failover", event.Failover),
 	)
-	return
 }
 
 type openAIErrorResponse struct {

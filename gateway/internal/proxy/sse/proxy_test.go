@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 )
 
@@ -68,7 +69,7 @@ func TestProxyChatCompletionsForwardsSSE(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxy := NewProxy(Options{Logger: noopLogger{}})
+	proxy := NewProxy(Options{Logger: observability.NopLogger()})
 	recorder := httptest.NewRecorder()
 
 	stats, err := proxy.ProxyChatCompletions(context.Background(), recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), Input{
@@ -120,7 +121,7 @@ func TestProxyStreamingIgnoresReadTimeoutAfterFirstChunk(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxy := NewProxy(Options{Logger: noopLogger{}})
+	proxy := NewProxy(Options{Logger: observability.NopLogger()})
 	recorder := httptest.NewRecorder()
 
 	stats, err := proxy.ProxyChatCompletions(context.Background(), recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), Input{
@@ -189,7 +190,7 @@ func TestProxyFailoverOnFirstChunkTimeout(t *testing.T) {
 
 	proxy := NewProxy(Options{
 		Router: channelRouter,
-		Logger: noopLogger{},
+		Logger: observability.NopLogger(),
 	})
 
 	recorder := httptest.NewRecorder()
@@ -224,7 +225,3 @@ type fakeConfigLoader struct {
 func (f fakeConfigLoader) Get(_ context.Context, key string) (string, error) {
 	return f.values[key], nil
 }
-
-type noopLogger struct{}
-
-func (noopLogger) Printf(string, ...any) {}

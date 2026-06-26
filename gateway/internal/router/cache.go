@@ -79,6 +79,10 @@ func (c *LocalCache) InvalidateModelMappings(gatewayModelName string) {
 	c.modelMappings.Delete(gatewayModelName)
 }
 
+func (c *LocalCache) InvalidateAllModelMappings() {
+	c.modelMappings = sync.Map{}
+}
+
 func (c *LocalCache) InvalidateChannel(channelID int64) {
 	c.channels.Delete(channelID)
 }
