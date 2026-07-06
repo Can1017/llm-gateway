@@ -2,6 +2,7 @@
 import {
   NButton,
   NCard,
+  NDataTable,
   NDescriptions,
   NDescriptionsItem,
   NDivider,
@@ -13,10 +14,11 @@ import {
   NSpace,
   NStatistic,
   useMessage,
+  type DataTableColumns,
 } from 'naive-ui'
-import { onMounted, reactive, ref } from 'vue'
+import { h, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { createApiKey } from '@/api/apiKeys'
+import { createApiKey, listApiKeys } from '@/api/apiKeys'
 import { listModelAccessPolicies } from '@/api/modelAccessPolicies'
 import { listRateLimitPolicies } from '@/api/rateLimitPolicies'
 import { getTenant, getTenantBalance, topUpTenantBalance } from '@/api/tenants'
@@ -26,12 +28,20 @@ import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { useDebugPanel } from '@/composables/useDebugPanel'
 import type {
+  ApiKeyResponse,
   BalanceResponse,
   ModelAccessPolicyResponse,
   RateLimitPolicyResponse,
   TenantResponse,
 } from '@/types/entities'
-import { ENTITY_STATUS, billingScopeOptions, formatDateTime } from '@/utils/constants'
+import {
+  ENTITY_STATUS,
+  billingScopeOptions,
+  formatDateTime,
+  modelAccessTierLabel,
+  modelAccessTierOptions,
+} from '@/utils/constants'
+import type { ModelAccessTier } from '@/types/api'
 
 const route = useRoute()
 const router = useRouter()
@@ -54,6 +64,7 @@ const keyForm = reactive({
   name: '',
   billingScope: 'TENANT' as 'TENANT' | 'USER',
   userId: null as number | null,
+  modelAccessTier: 'CAPABILITY_ONLY' as ModelAccessTier,
   rateLimitPolicyId: null as number | null,
   modelAccessPolicyId: null as number | null,
   allowedModels: '',
@@ -63,6 +74,41 @@ const keyForm = reactive({
   dailyTokenLimit: null as number | null,
   concurrentLimit: null as number | null,
 })
+
+const keyFilters = reactive({
+  modelAccessTier: null as ModelAccessTier | null,
+  pageNo: 1,
+  pageSize: 10,
+})
+
+const keysLoading = ref(false)
+const keys = ref<ApiKeyResponse[]>([])
+const keysTotal = ref(0)
+
+const keyColumns: DataTableColumns<ApiKeyResponse> = [
+  { title: 'ID', key: 'id', width: 70 },
+  { title: '名称', key: 'name' },
+  { title: '前缀', key: 'keyPrefix', width: 100 },
+  {
+    title: '访问层级',
+    key: 'modelAccessTier',
+    width: 140,
+    render: (row) => modelAccessTierLabel(row.modelAccessTier),
+  },
+  {
+    title: '状态',
+    key: 'status',
+    width: 80,
+    render: (row) => h(StatusTag, { status: row.status }),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 80,
+    render: (row) =>
+      h(NButton, { size: 'small', onClick: () => router.push(`/keys/${row.id}`) }, { default: () => '详情' }),
+  },
+]
 
 const rateLimitPolicyOptions = ref<{ label: string; value: number }[]>([])
 const modelAccessPolicyOptions = ref<{ label: string; value: number }[]>([])
@@ -84,12 +130,30 @@ async function loadPolicies() {
   }))
 }
 
+async function loadKeys() {
+  keysLoading.value = true
+  try {
+    const result = await listApiKeys(tenantId, {
+      modelAccessTier: keyFilters.modelAccessTier ?? undefined,
+      pageNo: keyFilters.pageNo,
+      pageSize: keyFilters.pageSize,
+    })
+    keys.value = result.records
+    keysTotal.value = result.total
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : '加载 Key 列表失败')
+  } finally {
+    keysLoading.value = false
+  }
+}
+
 async function loadAll() {
   loading.value = true
   try {
     tenant.value = await getTenant(tenantId)
     balance.value = await getTenantBalance(tenantId)
     await loadPolicies()
+    await loadKeys()
     setDebugData({ tenant: tenant.value, balance: balance.value })
   } catch (e) {
     message.error(e instanceof Error ? e.message : '加载失败')
@@ -122,6 +186,7 @@ async function handleCreateKey() {
       name: keyForm.name,
       billingScope: keyForm.billingScope,
       userId: keyForm.userId ?? undefined,
+      modelAccessTier: keyForm.modelAccessTier,
       rateLimitPolicyId: keyForm.rateLimitPolicyId ?? undefined,
       modelAccessPolicyId: keyForm.modelAccessPolicyId ?? undefined,
       allowedModels: keyForm.allowedModels.trim() || undefined,
@@ -135,6 +200,7 @@ async function handleCreateKey() {
     plaintextKey.value = result.plaintextKey
     showKeyDialog.value = true
     keyForm.name = ''
+    await loadKeys()
     message.success('API Key 已创建')
   } catch (e) {
     message.error(e instanceof Error ? e.message : '创建失败')
@@ -194,6 +260,13 @@ onMounted(loadAll)
           <n-form-item v-if="keyForm.billingScope === 'USER'" label="用户 ID">
             <n-input-number v-model:value="keyForm.userId" :min="1" style="width: 200px" />
           </n-form-item>
+          <n-form-item label="模型访问层级">
+            <n-select
+              v-model:value="keyForm.modelAccessTier"
+              :options="modelAccessTierOptions"
+              style="width: 360px"
+            />
+          </n-form-item>
           <n-form-item label="限流策略组">
             <n-select
               v-model:value="keyForm.rateLimitPolicyId"
@@ -243,6 +316,30 @@ onMounted(loadAll)
         <p class="hint">
           未配置策略组时使用内联限流默认值；绑定策略组后，留空的覆盖字段将继承策略组模板。
         </p>
+      </n-card>
+
+      <n-card title="租户 API Key 列表">
+        <n-space style="margin-bottom: 12px">
+          <n-select
+            v-model:value="keyFilters.modelAccessTier"
+            :options="modelAccessTierOptions"
+            placeholder="访问层级筛选"
+            clearable
+            style="width: 200px"
+          />
+          <n-button @click="() => { keyFilters.pageNo = 1; loadKeys() }">查询</n-button>
+        </n-space>
+        <n-data-table
+          :loading="keysLoading"
+          :columns="keyColumns"
+          :data="keys"
+          :pagination="{
+            page: keyFilters.pageNo,
+            pageSize: keyFilters.pageSize,
+            itemCount: keysTotal,
+            onChange: (p: number) => { keyFilters.pageNo = p; loadKeys() },
+          }"
+        />
       </n-card>
 
       <n-card title="按 ID 查询 API Key">

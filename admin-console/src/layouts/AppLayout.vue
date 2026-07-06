@@ -29,6 +29,7 @@ const menuOptions = computed<MenuOption[]>(() => {
       { label: '租户', key: '/tenants' },
       { label: '渠道', key: '/channels' },
       { label: '模型映射', key: '/model-mappings' },
+      { label: '能力模型', key: '/capability-models' },
       { label: '模型定价', key: '/model-prices' },
       { label: 'Admin 用户', key: '/admin-users' },
     )

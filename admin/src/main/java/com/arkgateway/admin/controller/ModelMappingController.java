@@ -48,11 +48,12 @@ public class ModelMappingController {
     public ApiResponse<PageResult<ModelMappingResponse>> list(
             @RequestParam(required = false) Long tenantId,
             @RequestParam(required = false) String gatewayModelName,
+            @RequestParam(required = false) String modelType,
             @RequestParam(required = false) Long channelId,
             @RequestParam(required = false) Integer status,
             @RequestParam(defaultValue = "1") long pageNo,
             @RequestParam(defaultValue = "20") long pageSize) {
-        ModelMappingQuery query = new ModelMappingQuery(tenantId, gatewayModelName, channelId, status, pageNo, pageSize);
+        ModelMappingQuery query = new ModelMappingQuery(tenantId, gatewayModelName, modelType, channelId, status, pageNo, pageSize);
         return ApiResponse.ok(modelMappingService.list(query, adminAuthService.requireCurrentAdmin()));
     }
 

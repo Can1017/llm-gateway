@@ -118,10 +118,52 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		slog.Int64("tenant_id", apiKeyContext.TenantId),
 		slog.String("key_prefix", keyDigest.KeyPrefix),
 		slog.String("billing_scope", apiKeyContext.BillingScope),
+		slog.String("model_access_tier", apiKeyContext.EffectiveModelAccessTier()),
 	)
+
+	if h.channelRouter != nil {
+		if err := h.channelRouter.ValidateModelAccess(ctx, router.Request{
+			GatewayModelName: request.Model,
+			TenantID:         apiKeyContext.TenantId,
+		}, apiKeyContext.EffectiveModelAccessTier()); err != nil {
+			switch {
+			case errors.Is(err, router.ErrNamedModelForbidden):
+				h.logger.Warn(ctx, observability.StageRouter, "named model access denied",
+					slog.String("model", request.Model),
+					slog.String("model_access_tier", apiKeyContext.EffectiveModelAccessTier()),
+				)
+				writeOpenAIError(
+					w,
+					http.StatusForbidden,
+					"model_access_denied",
+					"This API key cannot access named models; use a capability model instead",
+				)
+			case errors.Is(err, router.ErrModelNotRoutable):
+				writeOpenAIError(
+					w,
+					http.StatusNotFound,
+					"model_not_found",
+					"The model '"+request.Model+"' does not exist or is not available",
+				)
+			default:
+				h.logger.Error(ctx, observability.StageRouter, "model access validation failed",
+					slog.String("model", request.Model),
+					slog.String("error", err.Error()),
+				)
+				writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Routing service is temporarily unavailable")
+			}
+			return
+		}
+	}
 
 	var route router.ChannelRoute
 	hasRoute := false
+	routeRequest := router.Request{
+		GatewayModelName: request.Model,
+		TenantID:         apiKeyContext.TenantId,
+		ForceCanary:      strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Canary")), "true"),
+		HashKey:          router.ExtractHashKey(r, bodyBytes, apiKeyContext.TenantId),
+	}
 
 	if h.rateLimit != nil {
 		estimatedTokens := ratelimit.EstimateRequestTokens(request.Messages, request.reservedOutputTokens())
@@ -183,11 +225,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.channelRouter != nil {
-		ctx, route, err = h.channelRouter.Route(ctx, router.Request{
-			GatewayModelName: request.Model,
-			TenantID:         apiKeyContext.TenantId,
-			ForceCanary:      strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Canary")), "true"),
-		})
+		ctx, route, err = h.channelRouter.Route(ctx, routeRequest)
 		if err != nil {
 			switch {
 			case errors.Is(err, router.ErrModelNotRoutable):
@@ -212,6 +250,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		h.logger.Info(ctx, observability.StageRouter, "channel routed",
 			slog.String("model", request.Model),
+			slog.String("model_type", route.ModelType),
 			slog.Int64("channel_id", route.ChannelID),
 			slog.String("provider", route.Provider),
 			slog.String("upstream_model", route.UpstreamModelName),
@@ -226,11 +265,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	proxyInput := sse.Input{
-		RouteRequest: router.Request{
-			GatewayModelName: request.Model,
-			TenantID:         apiKeyContext.TenantId,
-			ForceCanary:      strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Canary")), "true"),
-		},
+		RouteRequest: routeRequest,
 		InitialRoute: route,
 		Body:         bodyBytes,
 	}

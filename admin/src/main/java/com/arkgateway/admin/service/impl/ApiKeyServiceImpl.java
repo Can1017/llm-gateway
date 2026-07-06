@@ -1,11 +1,14 @@
 package com.arkgateway.admin.service.impl;
 
 import com.arkgateway.admin.common.AdminUserContext;
+import com.arkgateway.admin.common.PageResult;
+import com.arkgateway.admin.dto.apikey.ApiKeyQuery;
 import com.arkgateway.admin.dto.apikey.ApiKeyRateLimitResponse;
 import com.arkgateway.admin.dto.apikey.ApiKeyResponse;
 import com.arkgateway.admin.dto.apikey.CreateApiKeyRequest;
 import com.arkgateway.admin.dto.apikey.CreateApiKeyResult;
 import com.arkgateway.admin.dto.apikey.UpdateApiKeyRateLimitRequest;
+import com.arkgateway.admin.dto.apikey.UpdateApiKeyRequest;
 import com.arkgateway.admin.entity.ApiKey;
 import com.arkgateway.admin.entity.ApiKeyRateLimit;
 import com.arkgateway.admin.entity.Department;
@@ -16,6 +19,7 @@ import com.arkgateway.admin.entity.Tenant;
 import com.arkgateway.admin.enums.AdminRole;
 import com.arkgateway.admin.enums.BillingScope;
 import com.arkgateway.admin.enums.EntityStatus;
+import com.arkgateway.admin.enums.ModelAccessTier;
 import com.arkgateway.admin.exception.AdminException;
 import com.arkgateway.admin.gateway.ApiKeyAuthCacheService;
 import com.arkgateway.admin.mapper.ApiKeyMapper;
@@ -27,6 +31,7 @@ import com.arkgateway.admin.mapper.RateLimitPolicyMapper;
 import com.arkgateway.admin.mapper.TenantMapper;
 import com.arkgateway.admin.service.ApiKeyService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -114,6 +119,7 @@ public class ApiKeyServiceImpl implements ApiKeyService {
         apiKey.setKeyPrefix(keyPrefix);
         apiKey.setKeyHash(keyHash);
         apiKey.setAllowedModels(request.allowedModels());
+        apiKey.setModelAccessTier(resolveModelAccessTier(request.modelAccessTier()));
         apiKey.setRateLimitPolicyId(request.rateLimitPolicyId());
         apiKey.setModelAccessPolicyId(request.modelAccessPolicyId());
         apiKey.setStatus(EntityStatus.ENABLED.getCode());
@@ -149,6 +155,44 @@ public class ApiKeyServiceImpl implements ApiKeyService {
         ApiKey apiKey = requireApiKey(id);
         assertCanAccessTenant(operator, apiKey.getTenantId());
         return toResponse(apiKey);
+    }
+
+    @Override
+    public PageResult<ApiKeyResponse> list(ApiKeyQuery query, AdminUserContext operator) {
+        assertCanAccessTenant(operator, query.tenantId());
+
+        LambdaQueryWrapper<ApiKey> wrapper = new LambdaQueryWrapper<ApiKey>()
+                .eq(ApiKey::getTenantId, query.tenantId())
+                .orderByDesc(ApiKey::getCreatedAt);
+        if (query.modelAccessTier() != null) {
+            wrapper.eq(ApiKey::getModelAccessTier, query.modelAccessTier().name());
+        }
+
+        Page<ApiKey> page = apiKeyMapper.selectPage(new Page<>(query.pageNo(), query.pageSize()), wrapper);
+        List<ApiKeyResponse> records = page.getRecords().stream()
+                .map(this::toResponse)
+                .toList();
+        return new PageResult<>(page.getTotal(), page.getCurrent(), page.getSize(), records);
+    }
+
+    @Override
+    @Transactional
+    public ApiKeyResponse update(Long id, UpdateApiKeyRequest request, AdminUserContext operator) {
+        ApiKey apiKey = requireApiKey(id);
+        assertCanAccessTenant(operator, apiKey.getTenantId());
+
+        ApiKey update = new ApiKey();
+        update.setId(apiKey.getId());
+        update.setModelAccessTier(request.modelAccessTier().name());
+        apiKeyMapper.updateById(update);
+
+        apiKey.setModelAccessTier(request.modelAccessTier().name());
+        if (Objects.equals(apiKey.getStatus(), EntityStatus.ENABLED.getCode())) {
+            apiKeyAuthCacheService.cacheEnabledKey(apiKey, requireRateLimit(id));
+        }
+        log.info("Gateway API key updated: id={}, modelAccessTier={}, by={}",
+                id, request.modelAccessTier(), operator.username());
+        return toResponse(requireApiKey(id));
     }
 
     @Override
@@ -392,6 +436,10 @@ public class ApiKeyServiceImpl implements ApiKeyService {
         }
     }
 
+    private String resolveModelAccessTier(ModelAccessTier tier) {
+        return tier != null ? tier.name() : ModelAccessTier.CAPABILITY_ONLY.name();
+    }
+
     private ApiKeyResponse toResponse(ApiKey apiKey) {
         return new ApiKeyResponse(
                 apiKey.getId(),
@@ -402,6 +450,9 @@ public class ApiKeyServiceImpl implements ApiKeyService {
                 apiKey.getName(),
                 apiKey.getKeyPrefix(),
                 apiKey.getAllowedModels(),
+                apiKey.getModelAccessTier() != null
+                        ? apiKey.getModelAccessTier()
+                        : ModelAccessTier.CAPABILITY_ONLY.name(),
                 apiKey.getRateLimitPolicyId(),
                 apiKey.getModelAccessPolicyId(),
                 apiKey.getStatus(),

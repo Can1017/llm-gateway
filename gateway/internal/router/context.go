@@ -15,6 +15,9 @@ type ChannelRoute struct {
 	UpstreamKey         string
 	UpstreamKeyPrefix   string
 	UpstreamModelName   string
+	ModelType           string
+	HashKey             string
+	RingIndex           int
 	FirstChunkTimeoutMs int
 	ConnectTimeoutMs    int
 	ReadTimeoutMs       int

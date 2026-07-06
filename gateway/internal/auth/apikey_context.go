@@ -16,6 +16,19 @@ type ApiKeyContext struct {
 	KeyPrefix       string                `json:"key_prefix"`
 	RateLimitPolicy ApiKeyRateLimitPolicy `json:"rate_limit_policy"`
 	AllowedModels   *string               `json:"allowed_models"`
+	ModelAccessTier string                `json:"model_access_tier"`
+}
+
+const (
+	ModelAccessTierNamedAndCapability = "NAMED_AND_CAPABILITY"
+	ModelAccessTierCapabilityOnly     = "CAPABILITY_ONLY"
+)
+
+func (c ApiKeyContext) EffectiveModelAccessTier() string {
+	if c.ModelAccessTier == "" {
+		return ModelAccessTierCapabilityOnly
+	}
+	return c.ModelAccessTier
 }
 
 type ApiKeyRateLimitPolicy struct {

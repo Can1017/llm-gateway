@@ -6,6 +6,7 @@ public record ModelMappingResponse(
         Long id,
         Long tenantId,
         String gatewayModelName,
+        String modelType,
         Long channelId,
         String upstreamModelName,
         Integer weight,

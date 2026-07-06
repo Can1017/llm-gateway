@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/config"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 )
@@ -198,6 +199,7 @@ func TestProxyFailoverOnFirstChunkTimeout(t *testing.T) {
 		RouteRequest: router.Request{GatewayModelName: "deepseek-flash"},
 		InitialRoute: router.ChannelRoute{
 			ChannelID:           1,
+			ModelType:           config.ModelTypeNamed,
 			BaseURL:             blocking.URL,
 			UpstreamKey:         "sk-block",
 			UpstreamModelName:   "deepseek-v4-flash",
@@ -212,6 +214,83 @@ func TestProxyFailoverOnFirstChunkTimeout(t *testing.T) {
 	}
 	if !stats.Failover || stats.ChannelID != 2 {
 		t.Fatalf("stats = %+v", stats)
+	}
+	if !strings.Contains(recorder.Body.String(), "data: [DONE]") {
+		t.Fatalf("body = %q", recorder.Body.String())
+	}
+}
+
+func TestProxyCapabilityFailoverStepsClockwiseOnRing(t *testing.T) {
+	blocking := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		time.Sleep(2 * time.Second)
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer blocking.Close()
+
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer fast.Close()
+
+	mappings := []map[string]any{
+		{"id": 1, "channel_id": 1, "model_type": "CAPABILITY", "upstream_model_name": "qwen-turbo", "weight": 10, "canary_percent": 0, "status": 1},
+		{"id": 2, "channel_id": 2, "model_type": "CAPABILITY", "upstream_model_name": "deepseek-chat", "weight": 10, "canary_percent": 0, "status": 1},
+	}
+	mappingJSON, _ := json.Marshal(mappings)
+	channel1JSON, _ := json.Marshal(map[string]any{
+		"id": 1, "base_url": blocking.URL, "status": 1,
+		"api_keys": []map[string]any{{"id": 1, "upstream_key": "sk-block", "status": 1}},
+	})
+	channel2JSON, _ := json.Marshal(map[string]any{
+		"id": 2, "base_url": fast.URL, "status": 1,
+		"api_keys": []map[string]any{{"id": 2, "upstream_key": "sk-fast", "status": 1}},
+	})
+
+	loader := fakeConfigLoader{values: map[string]string{
+		"config:model:mappings:text-budget": string(mappingJSON),
+		"config:channel:1":                  string(channel1JSON),
+		"config:channel:2":                  string(channel2JSON),
+	}}
+	channelRouter := router.New(loader, nil)
+	hashKey := router.ExtractHashKey(nil, []byte(`{"messages":[{"role":"system","content":"fixed prompt"}]}`), 1)
+	_, initialRoute, err := channelRouter.Route(context.Background(), router.Request{
+		GatewayModelName: "text-budget",
+		HashKey:          hashKey,
+	})
+	if err != nil {
+		t.Fatalf("Route returned error: %v", err)
+	}
+	initialRoute.FirstChunkTimeoutMs = 200
+	initialRoute.ConnectTimeoutMs = 1000
+	initialRoute.ReadTimeoutMs = 5000
+
+	proxy := NewProxy(Options{
+		Router: channelRouter,
+		Logger: observability.NopLogger(),
+	})
+
+	recorder := httptest.NewRecorder()
+	stats, err := proxy.ProxyChatCompletions(context.Background(), recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), Input{
+		RouteRequest: router.Request{
+			GatewayModelName: "text-budget",
+			HashKey:          hashKey,
+		},
+		InitialRoute: initialRoute,
+		Body:         []byte(`{"model":"text-budget","messages":[{"role":"system","content":"fixed prompt"},{"role":"user","content":"hi"}],"stream":true}`),
+	})
+	if err != nil {
+		t.Fatalf("ProxyChatCompletions: %v", err)
+	}
+	if !stats.Failover || stats.ChannelID == initialRoute.ChannelID {
+		t.Fatalf("stats = %+v, initial channel = %d", stats, initialRoute.ChannelID)
 	}
 	if !strings.Contains(recorder.Body.String(), "data: [DONE]") {
 		t.Fatalf("body = %q", recorder.Body.String())

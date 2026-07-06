@@ -1,6 +1,7 @@
 package com.arkgateway.admin.dto.apikey;
 
 import com.arkgateway.admin.enums.BillingScope;
+import com.arkgateway.admin.enums.ModelAccessTier;
 import jakarta.validation.constraints.NotBlank;
 
 public record CreateApiKeyRequest(
@@ -11,6 +12,7 @@ public record CreateApiKeyRequest(
         Long rateLimitPolicyId,
         Long modelAccessPolicyId,
         String allowedModels,
+        ModelAccessTier modelAccessTier,
         Integer rpmLimit,
         Integer tpmLimit,
         Integer dailyReqLimit,

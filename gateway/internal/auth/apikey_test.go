@@ -88,6 +88,39 @@ func TestAuthenticateGatewayKeyNotFound(t *testing.T) {
 	}
 }
 
+func TestAuthenticateGatewayKeyModelAccessTier(t *testing.T) {
+	digest, err := ParseGatewayKey("Bearer sk-test-secret")
+	if err != nil {
+		t.Fatalf("ParseGatewayKey returned error: %v", err)
+	}
+
+	store := fakeKeyStore{values: map[string]string{
+		digest.RedisKey: `{"api_key_id":1,"tenant_id":1,"billing_scope":"TENANT","status":1,"key_prefix":"sk-test...","model_access_tier":"NAMED_AND_CAPABILITY","rate_limit_policy":{"status":1}}`,
+	}}
+	ctx, _, err := AuthenticateGatewayKey(context.Background(), "Bearer sk-test-secret", store)
+	if err != nil {
+		t.Fatalf("AuthenticateGatewayKey returned error: %v", err)
+	}
+
+	apiKeyContext, ok := ApiKeyContextFromContext(ctx)
+	if !ok {
+		t.Fatal("ApiKeyContextFromContext returned false")
+	}
+	if apiKeyContext.ModelAccessTier != ModelAccessTierNamedAndCapability {
+		t.Fatalf("ModelAccessTier = %q, want %q", apiKeyContext.ModelAccessTier, ModelAccessTierNamedAndCapability)
+	}
+	if apiKeyContext.EffectiveModelAccessTier() != ModelAccessTierNamedAndCapability {
+		t.Fatalf("EffectiveModelAccessTier = %q", apiKeyContext.EffectiveModelAccessTier())
+	}
+}
+
+func TestEffectiveModelAccessTierDefaultsToCapabilityOnly(t *testing.T) {
+	ctx := ApiKeyContext{}
+	if ctx.EffectiveModelAccessTier() != ModelAccessTierCapabilityOnly {
+		t.Fatalf("EffectiveModelAccessTier = %q, want %q", ctx.EffectiveModelAccessTier(), ModelAccessTierCapabilityOnly)
+	}
+}
+
 func TestAuthenticateGatewayKeyDisabled(t *testing.T) {
 	digest, err := ParseGatewayKey("Bearer sk-test-secret")
 	if err != nil {

@@ -9,6 +9,7 @@ import type {
 export function listModelMappings(params: {
   tenantId?: number
   gatewayModelName?: string
+  modelType?: string
   channelId?: number
   status?: number
   pageNo?: number

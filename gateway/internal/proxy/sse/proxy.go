@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/config"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
@@ -84,6 +85,7 @@ func (p *Proxy) resolveRoute(
 	input Input,
 	excluded []int64,
 	useInitialRoute bool,
+	failoverFromRingIndex int,
 ) (router.ChannelRoute, error) {
 	if useInitialRoute && input.InitialRoute.ChannelID > 0 {
 		for _, channelID := range excluded {
@@ -102,6 +104,10 @@ func (p *Proxy) resolveRoute(
 
 	req := input.RouteRequest
 	req.ExcludeChannelIDs = excluded
+	if input.InitialRoute.ModelType == config.ModelTypeCapability && failoverFromRingIndex >= 0 {
+		req.FailoverStep = true
+		req.FailoverFromRingIndex = failoverFromRingIndex
+	}
 	_, route, err := p.router.Route(ctx, req)
 	return route, err
 }

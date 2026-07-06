@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS `api_key` (
   `key_prefix` VARCHAR(32) NOT NULL COMMENT 'Safe display prefix only',
   `key_hash` CHAR(64) NOT NULL COMMENT 'SHA-256 hex of Gateway API key; plaintext is never stored',
   `allowed_models` JSON DEFAULT NULL COMMENT 'Optional model allowlist; null means policy default',
+  `model_access_tier` VARCHAR(32) NOT NULL DEFAULT 'CAPABILITY_ONLY' COMMENT 'NAMED_AND_CAPABILITY or CAPABILITY_ONLY',
   `status` TINYINT NOT NULL DEFAULT 1 COMMENT '1-enabled, 2-disabled, 3-revoked',
   `expires_at` DATETIME(3) DEFAULT NULL COMMENT 'Optional key expiration time',
   `last_used_at` DATETIME(3) DEFAULT NULL,
@@ -215,6 +216,7 @@ CREATE TABLE IF NOT EXISTS `model_mapping` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
   `tenant_id` BIGINT DEFAULT NULL COMMENT 'Null means global mapping',
   `gateway_model_name` VARCHAR(128) NOT NULL COMMENT 'Client-facing model name',
+  `model_type` VARCHAR(16) NOT NULL DEFAULT 'NAMED' COMMENT 'NAMED or CAPABILITY',
   `channel_id` BIGINT NOT NULL COMMENT 'Upstream channel id',
   `upstream_model_name` VARCHAR(128) NOT NULL COMMENT 'Provider model name',
   `weight` INT NOT NULL DEFAULT 10 COMMENT 'Weight among same gateway model mappings',
@@ -496,14 +498,17 @@ ON DUPLICATE KEY UPDATE
   `key_prefix` = VALUES(`key_prefix`),
   `status` = VALUES(`status`);
 
-INSERT INTO `model_mapping` (`id`, `tenant_id`, `gateway_model_name`, `channel_id`, `upstream_model_name`, `weight`, `canary_percent`, `status`)
+INSERT INTO `model_mapping` (`id`, `tenant_id`, `gateway_model_name`, `model_type`, `channel_id`, `upstream_model_name`, `weight`, `canary_percent`, `status`)
 VALUES
-  (1, NULL, 'gpt-4', 1, 'qwen-max', 10, 0, 1),
-  (2, NULL, 'gpt-4', 2, 'deepseek-chat', 10, 0, 1),
-  (3, NULL, 'deepseek-chat', 2, 'deepseek-chat', 10, 0, 1)
+  (1, NULL, 'gpt-4', 'NAMED', 1, 'qwen-max', 10, 0, 1),
+  (2, NULL, 'gpt-4', 'NAMED', 2, 'deepseek-chat', 10, 0, 1),
+  (3, NULL, 'deepseek-chat', 'NAMED', 2, 'deepseek-chat', 10, 0, 1),
+  (4, NULL, 'text-budget', 'CAPABILITY', 1, 'qwen-turbo', 10, 0, 1),
+  (5, NULL, 'text-budget', 'CAPABILITY', 2, 'deepseek-chat', 10, 0, 1)
 ON DUPLICATE KEY UPDATE
   `tenant_id` = VALUES(`tenant_id`),
   `gateway_model_name` = VALUES(`gateway_model_name`),
+  `model_type` = VALUES(`model_type`),
   `channel_id` = VALUES(`channel_id`),
   `upstream_model_name` = VALUES(`upstream_model_name`),
   `weight` = VALUES(`weight`),

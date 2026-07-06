@@ -85,6 +85,12 @@ const router = createRouter({
           meta: { roles: ['SUPER_ADMIN'], title: '模型映射' },
         },
         {
+          path: 'capability-models',
+          name: 'capability-models',
+          component: () => import('@/views/CapabilityModelsView.vue'),
+          meta: { roles: ['SUPER_ADMIN'], title: '能力模型' },
+        },
+        {
           path: 'model-prices',
           name: 'model-prices',
           component: () => import('@/views/ModelPricesView.vue'),

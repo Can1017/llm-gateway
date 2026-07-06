@@ -26,6 +26,7 @@ public class ApiKey {
     private String keyPrefix;
     private String keyHash;
     private String allowedModels;
+    private String modelAccessTier;
     private Long rateLimitPolicyId;
     private Long modelAccessPolicyId;
     private Integer status;

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/config"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
@@ -38,9 +39,10 @@ func (p *Proxy) failoverLoop(
 	}
 	startedAt := time.Now()
 	useInitialRoute := input.InitialRoute.ChannelID > 0
+	failoverFromRingIndex := router.HashRingIndexUnset
 
 	for try := 0; try < 8; try++ {
-		route, err := p.resolveRoute(ctx, input, excluded, useInitialRoute)
+		route, err := p.resolveRoute(ctx, input, excluded, useInitialRoute, failoverFromRingIndex)
 		if err != nil {
 			return nil, err
 		}
@@ -88,6 +90,9 @@ func (p *Proxy) failoverLoop(
 		}
 
 		excluded = append(excluded, route.ChannelID)
+		if route.ModelType == config.ModelTypeCapability && route.RingIndex >= 0 {
+			failoverFromRingIndex = route.RingIndex
+		}
 		if p.circuits != nil {
 			reason := circuitbreaker.FailureUpstreamStream
 			if errors.Is(err, ErrFirstChunkTimeout) {

@@ -19,6 +19,7 @@ public class ModelMapping {
     private Long id;
     private Long tenantId;
     private String gatewayModelName;
+    private String modelType;
     private Long channelId;
     private String upstreamModelName;
     private Integer weight;

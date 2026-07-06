@@ -34,6 +34,26 @@ export const userTypeOptions = [
   { label: '应用', value: 'APPLICATION' as const },
 ]
 
+export const modelAccessTierOptions = [
+  { label: '命名 + 能力模型', value: 'NAMED_AND_CAPABILITY' as const },
+  { label: '仅能力模型', value: 'CAPABILITY_ONLY' as const },
+]
+
+export const modelAccessTierLabel = (tier: string | null | undefined): string => {
+  const found = modelAccessTierOptions.find((item) => item.value === tier)
+  return found?.label ?? String(tier ?? '-')
+}
+
+export const modelTypeOptions = [
+  { label: '命名模型 (NAMED)', value: 'NAMED' as const },
+  { label: '能力模型 (CAPABILITY)', value: 'CAPABILITY' as const },
+]
+
+export const modelTypeLabel = (type: string | null | undefined): string => {
+  const found = modelTypeOptions.find((item) => item.value === type)
+  return found?.label ?? String(type ?? '-')
+}
+
 export const formatDateTime = (value: string | null | undefined): string => {
   if (!value) return '-'
   return value.replace('T', ' ').slice(0, 19)

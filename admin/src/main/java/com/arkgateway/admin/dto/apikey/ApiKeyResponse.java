@@ -11,6 +11,7 @@ public record ApiKeyResponse(
         String name,
         String keyPrefix,
         String allowedModels,
+        String modelAccessTier,
         Long rateLimitPolicyId,
         Long modelAccessPolicyId,
         Integer status,

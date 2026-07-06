@@ -4,6 +4,7 @@ import com.arkgateway.admin.common.RedisKeyConstants;
 import com.arkgateway.admin.entity.ApiKey;
 import com.arkgateway.admin.entity.ApiKeyRateLimit;
 import com.arkgateway.admin.enums.EntityStatus;
+import com.arkgateway.admin.enums.ModelAccessTier;
 import com.arkgateway.admin.exception.AdminException;
 import com.arkgateway.admin.mapper.ApiKeyMapper;
 import com.arkgateway.admin.mapper.ApiKeyRateLimitMapper;
@@ -63,7 +64,8 @@ public class ApiKeyAuthCacheService {
                 apiKey.getStatus(),
                 apiKey.getKeyPrefix(),
                 resolvedRateLimit,
-                resolvedAllowedModels
+                resolvedAllowedModels,
+                resolveModelAccessTier(apiKey)
         );
 
         try {
@@ -120,6 +122,14 @@ public class ApiKeyAuthCacheService {
             return;
         }
         cacheEnabledKey(apiKey, rateLimit);
+    }
+
+    private String resolveModelAccessTier(ApiKey apiKey) {
+        String tier = apiKey.getModelAccessTier();
+        if (tier == null || tier.isBlank()) {
+            return ModelAccessTier.CAPABILITY_ONLY.name();
+        }
+        return tier;
     }
 
     public void evict(String keyHash) {

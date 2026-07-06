@@ -7,13 +7,14 @@ import {
   NForm,
   NFormItem,
   NInputNumber,
+  NSelect,
   NSpace,
   useDialog,
   useMessage,
 } from 'naive-ui'
 import { onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { disableApiKey, getApiKey, getApiKeyRateLimit, updateApiKeyRateLimit } from '@/api/apiKeys'
+import { disableApiKey, getApiKey, getApiKeyRateLimit, updateApiKey, updateApiKeyRateLimit } from '@/api/apiKeys'
 import { getModelAccessPolicy } from '@/api/modelAccessPolicies'
 import { getRateLimitPolicy } from '@/api/rateLimitPolicies'
 import JsonPanel from '@/components/JsonPanel.vue'
@@ -21,7 +22,12 @@ import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { useDebugPanel } from '@/composables/useDebugPanel'
 import type { ApiKeyRateLimitResponse, ApiKeyResponse } from '@/types/entities'
-import { formatDateTime } from '@/utils/constants'
+import type { ModelAccessTier } from '@/types/api'
+import { formatDateTime, modelAccessTierLabel, modelAccessTierOptions } from '@/utils/constants'
+
+const tierForm = reactive({
+  modelAccessTier: 'CAPABILITY_ONLY' as ModelAccessTier,
+})
 
 const route = useRoute()
 const router = useRouter()
@@ -70,11 +76,22 @@ async function loadAll() {
       concurrentLimit: rateLimit.value.concurrentLimit,
       status: rateLimit.value.status,
     })
+    tierForm.modelAccessTier = apiKey.value.modelAccessTier
     setDebugData({ apiKey: apiKey.value, rateLimit: rateLimit.value })
   } catch (e) {
     message.error(e instanceof Error ? e.message : '加载失败')
   } finally {
     loading.value = false
+  }
+}
+
+async function saveTier() {
+  try {
+    apiKey.value = await updateApiKey(keyId, { modelAccessTier: tierForm.modelAccessTier })
+    setDebugData(apiKey.value)
+    message.success('模型访问层级已更新')
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : '更新失败')
   }
 }
 
@@ -166,9 +183,24 @@ onMounted(loadAll)
             <template v-else>-</template>
           </n-descriptions-item>
           <n-descriptions-item label="内联允许模型">{{ apiKey.allowedModels ?? '-' }}</n-descriptions-item>
+          <n-descriptions-item label="模型访问层级">{{ modelAccessTierLabel(apiKey.modelAccessTier) }}</n-descriptions-item>
           <n-descriptions-item label="状态"><StatusTag :status="apiKey.status" /></n-descriptions-item>
           <n-descriptions-item label="创建时间">{{ formatDateTime(apiKey.createdAt) }}</n-descriptions-item>
         </n-descriptions>
+      </n-card>
+
+      <n-card title="模型访问层级">
+        <n-form :model="tierForm" label-placement="left" label-width="140">
+          <n-form-item label="访问层级">
+            <n-select v-model:value="tierForm.modelAccessTier" :options="modelAccessTierOptions" style="width: 280px" />
+          </n-form-item>
+          <n-form-item>
+            <n-button type="primary" @click="saveTier">保存访问层级</n-button>
+          </n-form-item>
+        </n-form>
+        <p class="hint">
+          CAPABILITY_ONLY：仅可调用能力模型（如 text-budget）；NAMED_AND_CAPABILITY：可同时调用命名模型与能力模型。
+        </p>
       </n-card>
 
       <n-card title="内联限流（Key 级覆盖）">

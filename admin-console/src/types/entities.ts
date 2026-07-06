@@ -1,4 +1,4 @@
-import type { AdminRole, BillingScope, EntityStatusName, InternalUserType } from './api'
+import type { AdminRole, BillingScope, EntityStatusName, InternalUserType, ModelAccessTier, ModelType } from './api'
 
 export interface LoginRequest {
   username: string
@@ -60,6 +60,7 @@ export interface ApiKeyResponse {
   name: string
   keyPrefix: string
   allowedModels: string | null
+  modelAccessTier: ModelAccessTier
   rateLimitPolicyId: number | null
   modelAccessPolicyId: number | null
   status: number
@@ -74,6 +75,7 @@ export interface CreateApiKeyRequest {
   billingScope?: BillingScope
   rateLimitPolicyId?: number
   modelAccessPolicyId?: number
+  modelAccessTier?: ModelAccessTier
   allowedModels?: string
   rpmLimit?: number
   tpmLimit?: number
@@ -85,6 +87,10 @@ export interface CreateApiKeyRequest {
 export interface CreateApiKeyResult {
   apiKey: ApiKeyResponse
   plaintextKey: string
+}
+
+export interface UpdateApiKeyRequest {
+  modelAccessTier: ModelAccessTier
 }
 
 export interface ApiKeyRateLimitResponse {
@@ -225,6 +231,7 @@ export interface ModelMappingResponse {
   id: number
   tenantId: number | null
   gatewayModelName: string
+  modelType: ModelType
   channelId: number
   upstreamModelName: string
   weight: number
@@ -242,6 +249,7 @@ export interface CreateModelMappingRequest {
   weight: number
   canaryPercent: number
   status?: EntityStatusName
+  modelType?: ModelType
 }
 
 export interface UpdateModelMappingRequest {
@@ -252,6 +260,56 @@ export interface UpdateModelMappingRequest {
   weight?: number
   canaryPercent?: number
   status?: EntityStatusName
+  modelType?: ModelType
+}
+
+export interface CapabilityChannelRouteResponse {
+  mappingId: number
+  channelId: number
+  channelName: string | null
+  upstreamModelName: string
+  weight: number
+  status: number
+}
+
+export interface HashRingChannelDistribution {
+  channelId: number
+  channelName: string | null
+  weight: number
+  vnodeCount: number
+  ringSharePercent: number
+}
+
+export interface CapabilityModelResponse {
+  gatewayModelName: string
+  tenantId: number | null
+  modelType: ModelType
+  routes: CapabilityChannelRouteResponse[]
+  hashRingDistribution: HashRingChannelDistribution[]
+}
+
+export interface CapabilityModelSummaryResponse {
+  gatewayModelName: string
+  tenantId: number | null
+  routeCount: number
+  totalWeight: number
+}
+
+export interface CapabilityChannelRouteRequest {
+  mappingId?: number
+  channelId: number
+  upstreamModelName: string
+  weight: number
+}
+
+export interface CreateCapabilityModelRequest {
+  tenantId?: number
+  gatewayModelName: string
+  routes: CapabilityChannelRouteRequest[]
+}
+
+export interface UpdateCapabilityModelRequest {
+  routes: CapabilityChannelRouteRequest[]
 }
 
 export interface ModelPriceResponse {
