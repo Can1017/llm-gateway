@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"testing"
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
@@ -173,6 +174,219 @@ func TestRouteFallsBackWhenPrimaryChannelHasNoUpstreamKey(t *testing.T) {
 	if route.ChannelID != 2 || route.UpstreamKey == "" {
 		t.Fatalf("route = %+v", route)
 	}
+}
+
+func TestRouteCapabilityUsesHashAffinity(t *testing.T) {
+	mappings := []config.ModelMappingSnapshot{
+		{ID: 1, ChannelID: 1, ModelType: config.ModelTypeCapability, UpstreamModelName: "qwen-turbo", Weight: 10, Status: config.StatusEnabled},
+		{ID: 2, ChannelID: 2, ModelType: config.ModelTypeCapability, UpstreamModelName: "deepseek-chat", Weight: 10, Status: config.StatusEnabled},
+	}
+	channel1 := config.ChannelConfigSnapshot{
+		ID:      1,
+		Name:    "Bailian",
+		BaseURL: "https://dashscope.aliyuncs.com",
+		Status:  config.StatusEnabled,
+		APIKeys: []config.ChannelApiKeySnapshot{
+			{ID: 1, UpstreamKey: "sk-bailian", Status: config.StatusEnabled},
+		},
+	}
+	channel2 := config.ChannelConfigSnapshot{
+		ID:      2,
+		Name:    "DeepSeek",
+		BaseURL: "https://api.deepseek.com",
+		Status:  config.StatusEnabled,
+		APIKeys: []config.ChannelApiKeySnapshot{
+			{ID: 2, UpstreamKey: "sk-deepseek", Status: config.StatusEnabled},
+		},
+	}
+
+	loader := fakeConfigLoader{
+		values: map[string]string{
+			config.ModelMappingsRedisKey("text-budget"): mustJSON(t, mappings),
+			config.ChannelRedisKey(1):                   mustJSON(t, channel1),
+			config.ChannelRedisKey(2):                   mustJSON(t, channel2),
+		},
+	}
+
+	r := New(loader, circuitbreaker.NewRegistry())
+	hashKey := ExtractHashKey(nil, []byte(`{"messages":[{"role":"system","content":"fixed prompt"}]}`), 1)
+
+	_, routeA, err := r.Route(context.Background(), Request{
+		GatewayModelName: "text-budget",
+		HashKey:          hashKey,
+	})
+	if err != nil {
+		t.Fatalf("Route returned error: %v", err)
+	}
+	_, routeB, err := r.Route(context.Background(), Request{
+		GatewayModelName: "text-budget",
+		HashKey:          hashKey,
+	})
+	if err != nil {
+		t.Fatalf("Route returned error: %v", err)
+	}
+	if routeA.ChannelID != routeB.ChannelID {
+		t.Fatalf("same hash key should route to same channel: %d vs %d", routeA.ChannelID, routeB.ChannelID)
+	}
+	if routeA.ModelType != config.ModelTypeCapability {
+		t.Fatalf("ModelType = %q, want %q", routeA.ModelType, config.ModelTypeCapability)
+	}
+	if routeA.RingIndex < 0 {
+		t.Fatalf("RingIndex = %d, want >= 0", routeA.RingIndex)
+	}
+}
+
+func TestRouteCapabilityFailoverStepsClockwise(t *testing.T) {
+	mappings := []config.ModelMappingSnapshot{
+		{ID: 1, ChannelID: 1, ModelType: config.ModelTypeCapability, UpstreamModelName: "qwen-turbo", Weight: 10, Status: config.StatusEnabled},
+		{ID: 2, ChannelID: 2, ModelType: config.ModelTypeCapability, UpstreamModelName: "deepseek-chat", Weight: 10, Status: config.StatusEnabled},
+	}
+	channel1 := config.ChannelConfigSnapshot{
+		ID: 1, BaseURL: "https://c1.example", Status: config.StatusEnabled,
+		APIKeys: []config.ChannelApiKeySnapshot{{ID: 1, UpstreamKey: "sk-1", Status: config.StatusEnabled}},
+	}
+	channel2 := config.ChannelConfigSnapshot{
+		ID: 2, BaseURL: "https://c2.example", Status: config.StatusEnabled,
+		APIKeys: []config.ChannelApiKeySnapshot{{ID: 2, UpstreamKey: "sk-2", Status: config.StatusEnabled}},
+	}
+
+	loader := fakeConfigLoader{
+		values: map[string]string{
+			config.ModelMappingsRedisKey("text-budget"): mustJSON(t, mappings),
+			config.ChannelRedisKey(1):                   mustJSON(t, channel1),
+			config.ChannelRedisKey(2):                   mustJSON(t, channel2),
+		},
+	}
+
+	r := New(loader, circuitbreaker.NewRegistry())
+	hashKey := ExtractHashKey(nil, []byte(`{"messages":[{"role":"system","content":"fixed prompt"}]}`), 1)
+
+	_, primary, err := r.Route(context.Background(), Request{
+		GatewayModelName: "text-budget",
+		HashKey:          hashKey,
+	})
+	if err != nil {
+		t.Fatalf("Route returned error: %v", err)
+	}
+
+	_, fallback, err := r.Route(context.Background(), Request{
+		GatewayModelName:      "text-budget",
+		HashKey:               hashKey,
+		ExcludeChannelIDs:     []int64{primary.ChannelID},
+		FailoverStep:          true,
+		FailoverFromRingIndex: primary.RingIndex,
+	})
+	if err != nil {
+		t.Fatalf("failover Route returned error: %v", err)
+	}
+	if fallback.ChannelID == primary.ChannelID {
+		t.Fatalf("failover should step to a different channel: still %d", fallback.ChannelID)
+	}
+	if fallback.RingIndex == primary.RingIndex {
+		t.Fatalf("failover should advance ring index")
+	}
+}
+
+func TestRouteCapabilityStepsOnBuildRouteFailure(t *testing.T) {
+	mappings := []config.ModelMappingSnapshot{
+		{ID: 1, ChannelID: 1, ModelType: config.ModelTypeCapability, UpstreamModelName: "qwen-turbo", Weight: 15, Status: config.StatusEnabled},
+		{ID: 2, ChannelID: 2, ModelType: config.ModelTypeCapability, UpstreamModelName: "deepseek-chat", Weight: 10, Status: config.StatusEnabled},
+	}
+	channel1 := config.ChannelConfigSnapshot{
+		ID: 1, BaseURL: "https://c1.example", Status: config.StatusEnabled,
+		APIKeys: nil,
+	}
+	channel2 := config.ChannelConfigSnapshot{
+		ID: 2, BaseURL: "https://c2.example", Status: config.StatusEnabled,
+		APIKeys: []config.ChannelApiKeySnapshot{{ID: 2, UpstreamKey: "sk-2", Status: config.StatusEnabled}},
+	}
+
+	loader := fakeConfigLoader{
+		values: map[string]string{
+			config.ModelMappingsRedisKey("chat-standard"): mustJSON(t, mappings),
+			config.ChannelRedisKey(1):                     mustJSON(t, channel1),
+			config.ChannelRedisKey(2):                     mustJSON(t, channel2),
+		},
+	}
+
+	r := New(loader, circuitbreaker.NewRegistry())
+	hashKey := ExtractHashKey(nil, []byte(`{"messages":[{"role":"system","content":"fixed prompt"}]}`), 1)
+
+	_, route, err := r.Route(context.Background(), Request{
+		GatewayModelName: "chat-standard",
+		HashKey:          hashKey,
+	})
+	if err != nil {
+		t.Fatalf("Route returned error: %v", err)
+	}
+	if route.ChannelID != 2 {
+		t.Fatalf("should step to channel 2 when channel 1 has no upstream keys, got channel %d", route.ChannelID)
+	}
+	if route.UpstreamKey != "sk-2" {
+		t.Fatalf("UpstreamKey = %q, want sk-2", route.UpstreamKey)
+	}
+}
+
+func TestRouteCapabilityDistributionUsesHashRing(t *testing.T) {
+	mappings := []config.ModelMappingSnapshot{
+		{ID: 1, ChannelID: 1, ModelType: config.ModelTypeCapability, UpstreamModelName: "m1", Weight: 15, Status: config.StatusEnabled},
+		{ID: 2, ChannelID: 2, ModelType: config.ModelTypeCapability, UpstreamModelName: "m2", Weight: 10, Status: config.StatusEnabled},
+	}
+	channel1 := config.ChannelConfigSnapshot{
+		ID: 1, BaseURL: "https://c1.example", Status: config.StatusEnabled,
+		APIKeys: []config.ChannelApiKeySnapshot{{ID: 1, UpstreamKey: "sk-1", Status: config.StatusEnabled}},
+	}
+	channel2 := config.ChannelConfigSnapshot{
+		ID: 2, BaseURL: "https://c2.example", Status: config.StatusEnabled,
+		APIKeys: []config.ChannelApiKeySnapshot{{ID: 2, UpstreamKey: "sk-2", Status: config.StatusEnabled}},
+	}
+	loader := fakeConfigLoader{values: map[string]string{
+		config.ModelMappingsRedisKey("text-budget"): mustJSON(t, mappings),
+		config.ChannelRedisKey(1):                   mustJSON(t, channel1),
+		config.ChannelRedisKey(2):                   mustJSON(t, channel2),
+	}}
+	r := New(loader, circuitbreaker.NewRegistry())
+	expectedLen := BuildHashRingFromMappings(mappings).Len()
+
+	direct := BuildHashRingFromMappings(mappings)
+	hits := map[int64]int{}
+	for i := 0; i < 200; i++ {
+		req := httpNewRequestForTest(i)
+		hashKey := ExtractHashKey(req, []byte(`{"messages":[{"role":"user","content":"hi"}]}`), 1)
+		want, ok := direct.Get(hashKey)
+		if !ok {
+			t.Fatal("direct ring lookup failed")
+		}
+		_, route, err := r.Route(context.Background(), Request{
+			GatewayModelName: "text-budget",
+			HashKey:          hashKey,
+		})
+		if err != nil {
+			t.Fatalf("Route: %v", err)
+		}
+		if i == 0 {
+			if got := r.Cache().RingLenForTest("text-budget"); got != expectedLen {
+				t.Fatalf("cached ring len=%d want=%d (stale or incomplete candidates?)", got, expectedLen)
+			}
+		}
+		if route.ChannelID != want {
+			if cached, ok := r.Cache().LookupRingGet("text-budget", hashKey); ok {
+				t.Fatalf("hash key %q: direct=%d cached=%d route=%d", hashKey[:8], want, cached, route.ChannelID)
+			}
+			t.Fatalf("hash key %q: direct=%d route=%d", hashKey[:8], want, route.ChannelID)
+		}
+		hits[route.ChannelID]++
+	}
+	if hits[2] == 0 {
+		t.Fatalf("expected channel 2 hits, got %+v", hits)
+	}
+}
+
+func httpNewRequestForTest(i int) *http.Request {
+	req, _ := http.NewRequest(http.MethodPost, "/", nil)
+	req.Header.Set("X-Agent-Id", "dist-agent")
+	req.Header.Set("X-Session-Id", "session-"+itoa(i))
+	return req
 }
 
 func TestRouteModelNotRoutable(t *testing.T) {

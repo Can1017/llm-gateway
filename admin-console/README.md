@@ -39,6 +39,8 @@ Vite 会将 `/api` 代理到 `http://localhost:8081`，无需额外 CORS 配置�
 | 租户 | /tenants | SUPER_ADMIN |
 | 内部用户 | /users | SUPER / TENANT |
 | 部门 | /departments | SUPER / TENANT |
+| 限流策略 | /rate-limit-policies | SUPER / TENANT |
+| 模型访问策略 | /model-access-policies | SUPER / TENANT |
 | 渠道 & 上游 Key | /channels | SUPER_ADMIN |
 | 模型映射 | /model-mappings | SUPER_ADMIN |
 | 模型定价 | /model-prices | SUPER_ADMIN |

@@ -3,6 +3,8 @@ package config
 import "fmt"
 
 const (
+	RedisGatewayConfigSyncTopic    = "gateway-config-sync"
+	RedisConfigVersionKey          = "config:version"
 	RedisConfigModelMappingsPrefix = "config:model:mappings:"
 	RedisConfigChannelPrefix       = "config:channel:"
 )

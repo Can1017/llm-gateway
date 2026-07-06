@@ -345,11 +345,34 @@ allowed_models
 
 #### RateLimiter Filter
 
-- 使用 Redis Lua 实现多 Gateway 节点共享限流。
-- RPM 请求进入前扣 1。
-- TPM 使用预估 token 先占用。
-- 流结束后按真实 usage 做修正。
-- 超限不访问上游。
+限流采用 **两阶段提交（Two-Phase Commit）** 模式，确保 RPM 精确计数、TPM 最终一致：
+
+**Phase 1 — 预扣减（Pre-Deduct，请求进入上游前）：**
+
+- 使用 Redis Lua 原子脚本 `check_and_deduct.lua` 实现多 Gateway 节点共享限流。
+- **RPM**：滑动窗口内 ZCARD 计数，未超限则 ZADD `{nowMs}:{randomSuffix}` member。RPM 不需要事后修正（每次请求固定计 1）。
+- **TPM 预扣估算（`EstimateRequestTokens`）**：冻结额度 = **预估 Prompt Token + 预估 Output Token**，再写入 Redis 滑动窗口。
+  - **Prompt（输入）**：从 `messages[].content` 提取可见文本（支持 string 与 `[{type,text}]` 多段 content），按 UTF-8 字符数粗算 token：`ceil(runes / 3)`（混合中英文场景的轻量启发式，不做完整 tokenizer）。
+  - **Output（输出）**：读取请求体 `max_tokens`（兼容 `max_completion_tokens`）；未传时使用 Gateway 默认值 **1024**。
+  - **示例**：Prompt 估算 50 + 默认 Output 1024 → Phase 1 预扣 **1074** TPM。
+  - Lua 脚本遍历窗口内所有 member，正则提取 `:(\d+)$` 累加 token 值，预扣值 + 窗口累计 ≤ 限制才放行。预占成功后 ZADD `{nowMs}:{randomSuffix}:{estimatedTokens}` member。
+- RPM 和 TPM 的 member 都携带同一个 `randomSuffix`，作为两阶段之间的**关联键（correlation key）**。
+
+**Phase 2 — 对账结算（Reconcile，流结束后）：**
+
+- SSE Proxy（或 sync proxy）流结束后，从上游响应的 `usage` 中提取真实的 `total_tokens`。
+- 调用 Redis Lua 脚本 `reconcile_tpm.lua`，以 `randomSuffix` 定位 Phase 1 中记录的 TPM member：
+  ```
+  ZRANGE 遍历 → string.find(member, randomSuffix) → ZREM 旧 member
+  → ZADD {nowMs}:{randomSuffix}:{actualTokens}（替换预估值）
+  ```
+- **Member 不存在时的处理**：如果窗口已滚动（member 已被 `ZREMRANGEBYSCORE` 清理），reconcile 中 `string.find` 无法匹配，返回 0——说明预占记录已过期，无需修正。
+- **Failover 场景**：每次上游尝试成功时都替换 member 的 token 值为当次的真实值，最后一次成功的 `total_tokens` 覆盖之前的所有预估值。
+- **发生错误时的处理**：如果请求未进入上游（Auth/RateLimit/Balance 拦截），没有 ZADD 记录，不需要 reconcile。如果上游返回了错误但无 `usage` 数据，`total_tokens=0`，reconcile 将 member 值设为 0。
+
+**Reconcile 调用点**：在 `failoverLoop` 的 `attempt` 成功后、`circuit.OnUpstreamSuccess` 之前调用。非流式（sync）和流式（stream）复用同一调用点。
+
+- 超限不访问上游（返回 `429` + `Retry-After`）。
 
 #### Balance Precheck Filter
 
@@ -395,14 +418,46 @@ CLOSED -> OPEN -> HALF_OPEN -> CLOSED
 
 #### SSE Proxy
 
-核心原则：
+Proxy 采用 **共享 Failover Loop + 双模式单次尝试** 的架构，流式和非流式请求共用同一套 `failoverLoop`（路由重选、排除已失败渠道、熔断回调），仅"单次上游调用"的实现不同。
+
+```text
+┌── failoverLoop ──────────────┐
+│  for attempt < 8:            │
+│    resolveRoute(excluded)    │  ← 共用：初始路由 + 回源重选 + 排除
+│    try(route)                │  ← 注入：streamOnce 或 syncOnce
+│    if OK → circuit.success   │
+│    if failoverEligible:      │
+│      excluded += channelID   │
+│      circuit.failure         │
+│      continue                │
+│    else → return error       │
+└──────────────────────────────┘
+```
+
+**Streaming mode (`streamOnce`)**：核心原则不变——
 
 - 不使用 `io.Copy` 盲转。
 - 使用 `bufio.Reader.ReadString('\n')` 按 SSE 行处理。
 - 每写一行立即 `Flush`。
-- 首包到达前不向客户端写响应。
-- 首包超时时可安全切换上游。
+- `DisableCompression: true` 在上游 HTTP transport。
+- 首包到达前不向客户端写响应（不设 `WriteHeader(200)`）。
+- 首包超时时可安全切换上游（`firstChunkTimer` 触发 → `ErrFirstChunkTimeout` → failover）。
 - 一旦已向客户端发送 chunk，中途断流不做简单重放。
+
+**Non-streaming mode (`syncOnce`)**：
+
+非流式请求的上游在生成**全部内容后才返回完整 JSON 响应**，不存在"首包"概念。因此非流式模式采用不同的探测策略：
+
+- `buildUpstreamBody` 中 `stream` 字段从用户原始请求透传（而不是强制 `true`）。
+- `Accept: application/json` 替代 `text/event-stream`。
+- 使用 `io.ReadAll` 读取上游完整响应体。
+- Failover 触发条件（满足任一即切换上游并排除当前渠道）：
+  - **HTTP 4xx/5xx**：上游返回错误状态码 → `ErrUpstreamUnavailable`
+  - **连接失败**：TCP 握手失败或 DNS 解析失败 → `ErrUpstreamUnavailable`
+  - **Read Timeout**：在 `ReadTimeoutMs` 内未完成读取 → `ErrUpstreamUnavailable`
+- 成功后从完整 JSON 响应体中解析 `usage` 字段提取 token 统计。
+- 代理上游的 `Content-Type` 和 HTTP 状态码到客户端。
+- 流式和非流式的 `failoverLoop` 完全相同：路由重选、8 次尝试上限、排除列表、熔断回调——全部复用。
 
 ### 4.4 Java Control Admin
 
@@ -591,7 +646,9 @@ SSE 转发时，主 goroutine 只负责读上游、写下游、记录轻量统�
 
 这样即使 Kafka 或 Billing Engine 短暂抖动，也不会直接拖慢每个 chunk 的下发。
 
-### 6.4 首包超时优先 Failover，不同源重试
+### 6.4 首包超时优先 Failover（流式）/ HTTP 错误优先 Failover（非流式），不同源重试
+
+**流式请求：**
 
 首包超时说明当前上游已经在时延或可用性上不满足要求。默认策略应是：
 
@@ -600,6 +657,16 @@ SSE 转发时，主 goroutine 只负责读上游、写下游、记录轻量统�
 ```
 
 不建议对同一源做同等时长重试，否则用户等待时间会成倍增加。
+
+**非流式请求：**
+
+非流式上游在生成全部内容后才返回完整 JSON 响应，Gateway 只能监测以下异常并触发换源：
+
+- HTTP 4xx/5xx 错误码
+- TCP 连接失败 / DNS 解析失败
+- Read Timeout（在配置的 `readTimeoutMs` 内未完成读取）
+
+流式和非流式的 failover 循环完全共用同一套 `failoverLoop`——路由重选、排除已失败渠道、8 次尝试上限、熔断回调——仅"单次上游调用"的实现不同（`streamOnce` vs `syncOnce`）。
 
 ### 6.5 中途断流不作为第一阶段无感续写目标
 
@@ -888,6 +955,693 @@ gateway/
 ```
 
 `day10-sse.go` 保留为实验样例和回归测试参考，不再继续无限堆功能。
+
+---
+
+## Phase 1.5：权限系统重构指南：从扁平 Key 模型到策略组抽象
+
+### 1. 旧权限模型的不足
+
+#### 1.1 架构层面的根本缺陷：策略与凭据的强耦合
+
+当前 `api_keys` 表承载了四种不同职责，违反了单一职责原则：
+
+```text
+api_keys 表当前承担的职责：
+├── 认证凭据（key_hash / key_prefix）                    ← 合理
+├── 授权主体（user_id / tenant_id / billing_scope）     ← 合理
+├── 限流配置容器（rpm_limit / tpm_limit / daily_tok_limit）← 不合理
+└── 模型权限容器（allowed_models）                       ← 不合理
+```
+
+在 IAM 领域，认证（你是谁）和授权（你能做什么、做多少）理应是两个正交维度。当前的扁平模型将它们硬编码在同一行数据中，导致以下问题逐一暴露。
+
+#### 1.2 具体运维痛点
+
+**痛点一：配置漂移（Configuration Drift）**
+
+管理员对「研发三部全体成员」设置日 token 上限为 200 万。在当前模型下，这需要通过以下方式之一实现：
+
+```sql
+-- 方案 A：逐 Key 更新
+UPDATE api_keys SET daily_tok_limit = 2000000 WHERE department_id = 3;
+
+-- 方案 B：通过 allowed_models 字段限制
+UPDATE api_keys SET allowed_models = '["qwen-*","deepseek-chat"]' WHERE department_id = 3;
+```
+
+问题不在于 SQL 本身，而在于：
+
+- 如果 Admin 更新中途崩溃，一部分 Key 用了新策略，一部分还在旧缓存——没有任何原子性保证。
+- 新增员工创建 Key 时，管理员必须手动记住研发三部的策略参数，逐字段填入。
+- 半年后，研发三部内部存在三个不同版本的策略（因为不同时间段加入的员工 Key 配置不同），没有人能说清楚当前生效的到底是什么。
+
+**痛点二：缺乏批量变更能力**
+
+场景：平台新增接入了一个上游模型（如 `claude-4-sonnet`），管理员希望「当前租户下所有 Key 自动获得该模型的访问权限」。
+
+在当前模型下，`allowed_models` 是内联 JSON 字段，无法用一条 SQL 完成条件式追加（需要读取 → 解析 JSON → 追加 → 写回）。这通常是管理员手动逐个 Key 编辑，或者在 Admin 后台代码中写一个批量更新脚本——后者本身就是「这个模型错了」的信号。
+
+**痛点三：限流统计维度错位**
+
+当前 RateLimiter 为每个 Key 创建独立的 Redis 桶：
+
+```text
+rate:apikey:{apiKeyId}:rpm  →  Key 567 的 RPM 桶
+rate:apikey:{apiKeyId}:tpm  →  Key 567 的 TPM 桶
+```
+
+这意味着一个部门 50 个 Key，就是 50 套独立的限流器。部门总 QPS 是 50 个独立值的和，但平台没有任何机制可以设置「部门总 RPM 不能超过 10000」——因为部门级别的限流桶根本不存在。
+
+**痛点四：策略-凭据生命周期不一致**
+
+一个 Key 被禁用（`status=DISABLED`）或吊销时，它携带的策略配置也随之「湮灭」。如果这个 Key 是某部门唯一一个配置了「允许访问 gpt-4-vision」的 Key，管理员在重建 Key 时会丢失这个策略历史——因为策略没有独立于 Key 的存在。
+
+### 2. 新权限模型的设计思路与整体框架
+
+#### 2.1 核心原则：策略与凭据解耦，展开在冷路径
+
+```text
+┌──────────────────────────────────────────────────────────────┐
+│                       设计原则                                │
+│                                                              │
+│  1. 策略是独立实体，有自己的 CRUD 生命周期                     │
+│  2. Key 通过外键引用策略组，而非内联策略字段                    │
+│  3. 策略组 → 内联字段的「展开」发生在 Admin 写 Redis 缓存时      │
+│  4. Gateway 热路径完全不感知策略组的存在                       │
+│  5. 策略组变更时，受影响 Key 通过 config version bump 懒刷新    │
+└──────────────────────────────────────────────────────────────┘
+```
+
+这意味着：
+
+- RateLimiter 依然看到 `ApiKeyContext.RateLimitPolicy` 内联字段（`rpm_limit`、`tpm_limit` 等），不感知策略组。
+- AuthFilter 依然从 `sync.Map` 拿 `ApiKeyContext`，结构完全不变。
+- 唯一的改动发生在 Admin → Redis 这条冷路径上。
+
+#### 2.2 数据模型变更
+
+**新增策略模板表**
+
+```sql
+-- 限流策略模板
+CREATE TABLE rate_limit_policies (
+  id               BIGINT PRIMARY KEY AUTO_INCREMENT,
+  tenant_id        BIGINT NOT NULL,
+  name             VARCHAR(128) NOT NULL COMMENT '策略名称，如「研发部默认」「生产Bot高吞吐」',
+  rpm_limit        INT          COMMENT 'NULL = 不限',
+  tpm_limit        INT          COMMENT 'NULL = 不限',
+  daily_req_limit  INT          COMMENT 'NULL = 不限',
+  daily_tok_limit  INT          COMMENT 'NULL = 不限',
+  concurrent_limit INT DEFAULT 0 COMMENT '0 = 不限',
+  is_enabled       TINYINT(1) DEFAULT 1,
+  created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at       DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_tenant_name (tenant_id, name)
+) COMMENT '限流策略模板，可被多个 API Key 引用';
+
+-- 模型访问策略模板
+CREATE TABLE model_access_policies (
+  id               BIGINT PRIMARY KEY AUTO_INCREMENT,
+  tenant_id        BIGINT NOT NULL,
+  name             VARCHAR(128) NOT NULL COMMENT '策略名称',
+  allowed_models   JSON NOT NULL COMMENT '["gpt-4","deepseek-*"]，["*"]表示全部模型',
+  denied_models    JSON          COMMENT '["gpt-4-vision-preview"]，deny 优先级高于 allow',
+  is_enabled       TINYINT(1) DEFAULT 1,
+  created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at       DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_tenant_name (tenant_id, name)
+) COMMENT '模型访问策略模板，可被多个 API Key 引用';
+```
+
+**`api_keys` 表变更**
+
+```sql
+ALTER TABLE api_keys
+  ADD COLUMN rate_limit_policy_id   BIGINT NULL
+    COMMENT 'FK → rate_limit_policies.id，NULL 时回退到 Key 自身的内联限流字段',
+  ADD COLUMN model_access_policy_id BIGINT NULL
+    COMMENT 'FK → model_access_policies.id，NULL 时回退到 Key 自身的 allowed_models 字段';
+
+-- 需要保留旧的内联字段作为回退选项（向后兼容）
+-- 已有的 rpm_limit / tpm_limit / daily_tok_limit / allowed_models 列不删除
+```
+
+**关键约束：**
+
+- `rate_limit_policy_id` 和 `model_access_policy_id` 均为 NULLABLE。
+- 为 NULL 时，Gateway 使用 Key 自身的内联字段（完全向后兼容已创建的 Key）。
+- 非 NULL 时，Admin 在构建 Redis 缓存时将策略组字段「展开」到 `ApiKeyContext` 的对应内联字段中。
+- 如果策略组本身被禁用（`is_enabled=0`），Admin 展开时回退到 Key 的内联字段，避免因管理员误禁用策略组导致大面积拒绝服务。
+
+#### 2.3 策略展开机制（Admin 侧）
+
+这是整个重构的核心逻辑，位于 Java Admin 的 `ApiKeyAuthCacheService` 中：
+
+```java
+// 构建 ApiKeyContext JSON 时的策略展开逻辑
+public ApiKeyContext buildApiKeyContext(ApiKeyEntity key) {
+    // 1. 解析限流策略
+    RateLimitPolicy rateLimit = resolveRateLimit(key);
+
+    // 2. 解析模型访问策略
+    List<String> allowedModels = resolveAllowedModels(key);
+
+    // 3. 组装 ApiKeyContext（Gateway 看到的就是这个结构）
+    return ApiKeyContext.builder()
+        .apiKeyId(key.getId())
+        .tenantId(key.getTenantId())
+        .userId(key.getUserId())
+        .billingScope(key.getBillingScope())
+        .rateLimitPolicy(rateLimit)   // ← 已展开为内联字段
+        .allowedModels(allowedModels) // ← 已展开为内联字段
+        .build();
+}
+
+private RateLimitPolicy resolveRateLimit(ApiKeyEntity key) {
+    if (key.getRateLimitPolicyId() != null) {
+        RateLimitPolicyEntity template = rateLimitPolicyRepo
+            .findByIdAndIsEnabledTrue(key.getRateLimitPolicyId());
+        if (template != null) {
+            // 策略组有效 → 用策略组的值
+            return RateLimitPolicy.from(template);
+        }
+        // 策略组被禁用 → 回退
+        log.warn("Rate limit policy {} disabled, fallback to inline",
+            key.getRateLimitPolicyId());
+    }
+    // NULL 或策略组失效 → 使用 Key 自身的内联字段
+    return RateLimitPolicy.from(key);
+}
+```
+
+**展开时机：**
+
+- Key 创建/更新时：Admin 写入 MySQL 后，立即展开并 `SET Redis`。
+- 策略组变更时：Admin 更新策略组 → 查询所有引用该策略组的 `api_key_id` → 逐条重新展开 → `SET Redis` → bump `config:version`。
+
+#### 2.4 策略组变更的缓存失效流程
+
+Admin 操作：修改「研发部默认」策略的日 token 上限
+
+```text
+1. BEGIN TX
+2. UPDATE rate_limit_policies
+     SET daily_tok_limit = 10000000
+     WHERE tenant_id = 1 AND name = '研发部默认'
+3. SELECT api_key_id FROM api_keys
+     WHERE rate_limit_policy_id = (
+       SELECT id FROM rate_limit_policies
+       WHERE tenant_id = 1 AND name = '研发部默认'
+     )
+4. COMMIT
+
+5. FOR EACH api_key_id:
+     buildApiKeyContext(key) → 展开新策略值
+     redis.set("auth:apikey:{hash}", newJson)
+
+6. redis.incr("config:version")
+7. redis.publish("config:bump", "version=" + newVersion)
+```
+
+#### 2.5 权限解析优先级（策略继承链）
+
+**限流参数生效优先级（越往下越高）：**
+
+```text
+rate_limit_policies 模板（如果 Key 引用了策略组）
+└── api_keys 内联字段覆盖（如果策略组中某字段为 NULL，取 Key 的内联值）
+```
+
+**模型访问权限生效优先级：**
+
+```text
+model_access_policies.allowed_models（策略组允许列表）
+├── model_access_policies.denied_models（策略组拒绝列表，优先于允许）
+└── api_keys.allowed_models（如果策略组为 NULL，回退到此）
+```
+
+如果需要在未来引入部门级策略（Department → Application → Key 三层继承），`policy_assignments` 表已在之前讨论中预留了设计，但 Phase 1 的策略组改造不需要到这个粒度。
+
+#### 2.6 向后兼容性保证
+
+**旧 Key**（`rate_limit_policy_id = NULL`，`model_access_policy_id = NULL`）：
+
+- Admin 展开时走回退逻辑，使用 `api_keys` 自身的 `rpm_limit` / `allowed_models`
+- Gateway 看到的 `ApiKeyContext` JSON 结构与改造前完全一致
+- 零行为变化
+
+**新 Key**（引用了策略组）：
+
+- Admin 展开后，`ApiKeyContext` JSON 中 `rpm_limit` 来自策略组
+- Gateway 的 RateLimiter 和 AuthFilter 感知不到字段来源变化
+- 热路径代码一行不变
+
+### 3. 新权限模型下的典型使用场景
+
+#### 场景一：为一整个部门创建统一的限流和模型策略
+
+**操作：**
+
+Admin 创建策略组：
+
+```http
+POST /admin/rate-limit-policies
+```
+
+```json
+{
+  "tenantId": 1,
+  "name": "研发三部默认限流",
+  "rpmLimit": 100,
+  "tpmLimit": 500000,
+  "dailyTokLimit": 10000000
+}
+```
+
+```http
+POST /admin/model-access-policies
+```
+
+```json
+{
+  "tenantId": 1,
+  "name": "研发三部模型池",
+  "allowedModels": ["qwen-*", "deepseek-chat", "deepseek-reasoner"],
+  "deniedModels": ["gpt-4-vision-preview"]
+}
+```
+
+创建 Key 时引用策略组：
+
+```http
+POST /admin/api-keys
+```
+
+```json
+{
+  "tenantId": 1,
+  "userId": 42,
+  "rateLimitPolicyId": 15,
+  "modelAccessPolicyId": 8
+}
+```
+
+**效果：** 该 Key 自动获得 100 RPM / 500K TPM 的限流配置，且只能访问 `qwen-*`、`deepseek-chat`、`deepseek-reasoner`。如果新员工加入研发三部，创建 Key 时只需引用同样的两个策略组 ID，无需手动记住参数。
+
+#### 场景二：批量调整部门全员的限额
+
+**操作：**
+
+```http
+PUT /admin/rate-limit-policies/15
+```
+
+```json
+{
+  "rpmLimit": 200,
+  "tpmLimit": 1000000,
+  "dailyTokLimit": 20000000
+}
+```
+
+**效果：** 研发三部所有引用该策略组的 Key（假设 50 个）在 `config:version` bump 后，通过 Redis Pub/Sub 机制自动拉取到新限额。不需要逐 Key 更新，不需要重启 Gateway，不需要担心部分 Key 被遗漏。
+
+#### 场景三：为高吞吐的生产 Bot 创建独立策略
+
+**操作：** 创建一个与默认策略不同的高吞吐策略，只分配给特定的机器 Key：
+
+```http
+POST /admin/rate-limit-policies
+```
+
+```json
+{
+  "tenantId": 1,
+  "name": "智能客服Bot高吞吐",
+  "rpmLimit": 500,
+  "tpmLimit": 2000000,
+  "concurrentLimit": 20
+}
+```
+
+创建生产 Bot 的 Key：
+
+```http
+POST /admin/api-keys
+```
+
+```json
+{
+  "tenantId": 1,
+  "userId": 0,
+  "rateLimitPolicyId": 16,
+  "modelAccessPolicyId": 8,
+  "billingScope": "APPLICATION"
+}
+```
+
+**效果：** 限流策略和模型访问策略可以独立组合——同一个模型池可以被低吞吐的人 Key 和高吞吐的机器 Key 共同引用，但使用不同的限流参数。
+
+#### 场景四：Key 级覆盖策略组中的特定字段
+
+**操作：** 研发三部某资深工程师需要比默认更高的 RPM：
+
+```http
+POST /admin/api-keys
+```
+
+```json
+{
+  "tenantId": 1,
+  "userId": 99,
+  "rateLimitPolicyId": 15,
+  "rpmLimit": 300,
+  "modelAccessPolicyId": 8
+}
+```
+
+**展开逻辑：**
+
+- 策略组 RPM = 100 → Key 内联 RPM = 300 → 最终生效 RPM = 300
+- 策略组 TPM = 500K → Key 内联 TPM = NULL → 最终生效 TPM = 500K
+
+**设计原则：** Key 级内联字段优先级高于策略组模板。这允许管理员在保持批量管理能力的同时，对个别 Key 微调。
+
+#### 场景五：为租户全局开放新模型
+
+**操作：** 平台新接入了 `claude-4-sonnet`，希望研发三部全员可用：
+
+```http
+PUT /admin/model-access-policies/8
+```
+
+```json
+{
+  "allowedModels": [
+    "qwen-*",
+    "deepseek-chat",
+    "deepseek-reasoner",
+    "claude-4-sonnet"
+  ]
+}
+```
+
+**效果：** 所有引用「研发三部模型池」策略组的 Key 在配置热更新后自动获得新模型访问权限，无需逐 Key 修改 `allowed_models`。
+
+---
+
+## Phase 2：双轨制模型路由与自适应一致性哈希
+
+> Phase 1（§7）完成后，Gateway 的鉴权、限流、路由、熔断、Failover 流水线已可支持单模型路由。  
+> Phase 2 的目标是将平台从"1:1 模型转发"升级为 **具名模型 + 能力模型双轨入口**，并引入 **自适应一致性哈希路由** 以最大化上游 Prompt Caching 红利。
+
+---
+
+### 1. 设计动机与场景分析
+
+在真实的企业 MaaS 落地中，上层应用和 Agent 对大模型的需求呈现两极分化：
+
+| 维度 | 高端推理 | 低端/批量任务 |
+|---|---|---|
+| **使用方** | Planner、核心推理、A/B 实验 | 分类、摘要、改写、标签、知识向量化、IDE 辅助 |
+| **模型指定方式** | 显式指定物理模型名（如 `qwen-2.5-72b-instruct`） | 面向能力标签（如 `"coding-standard"`、`"text-budget"`） |
+| **路由策略** | 固定映射，不做自动切换 | 平台自主决策流量分配、渠道切换、供应商替换 |
+| **缓存亲和性** | 低（Debug 面板每次不同 prompt） | **极高**（Agent 的 system prompt + tools schema 固定且体积庞大） |
+| **对故障的容忍度** | 低（需指定模型处理复杂推理） | 高（任何同类模型都可替代） |
+
+传统 Gateway 对这两种场景的模式都是 1:1 转发——模型名匹配 → 查映射 → 转发。这有两个问题：
+
+1. **无法赋能平台运营**：架构组无法在用户无感知的情况下做 FinOps（将高价闭源模型替换为自建集群）
+2. **破坏上游 Prompt Caching**：轮询或随机路由导致相同 Agent 的请求散落到不同上游节点，缓存命中率极低
+
+---
+
+### 2. 双轨模型入口设计
+
+#### 2.1 具名模型入口 (Named Models)
+
+**行为**：下游调用者显式指定物理模型名称（如 `"qwen-2.5-72b-instruct"`）。Gateway 执行凭证重写 → 透明转发 → 审计。如渠道不可用，Failover 时仍在映射表中查找下一候选渠道。
+
+**适用**：特权 Key 的开发调试、Agent Planner、平台 Benchmark。
+
+**开放限制**：仅对 Admin 授权的特权 API Key 开放。
+
+#### 2.2 能力模型入口 (Capability Abstractions)
+
+**行为**：下游调用者面向能力标签发起请求（如 `"coding-standard"`）。Gateway 的 Router 从一组物理渠道中按自适应一致性哈希选择最优节点，具体路由坍缩对调用方完全黑箱。
+
+**适用**：分类、摘要、改写、标签提取、知识向量化、常规多轮 Chatbot。
+
+**核心价值**：赋予平台运营方绝对的流量调配权与 FinOps 空间。可在用户零感知的前提下将底层渠道从高价闭源全量切替为高性价比的自建/开源集群。
+
+#### 2.3 数据模型变更
+
+**`model_mapping` 表增加 `model_type` 字段：**
+
+```sql
+ALTER TABLE `model_mapping`
+  ADD COLUMN `model_type` VARCHAR(16) NOT NULL DEFAULT 'NAMED'
+    COMMENT 'NAMED (explicit model) or CAPABILITY (virtual capability label)'
+    AFTER `gateway_model_name`;
+```
+
+- `NAMED`：`gateway_model_name` 是一个具体的物理模型名，映射到 1-2 个上游渠道（主备）
+- `CAPABILITY`：`gateway_model_name` 是一个能力标签，映射到多个上游渠道（>2），Router 用一致性哈希选择目标
+
+**`api_key` 表增加 `model_access_tier` 字段：**
+
+```sql
+ALTER TABLE `api_key`
+  ADD COLUMN `model_access_tier` VARCHAR(16) NOT NULL DEFAULT 'CAPABILITY_ONLY'
+    COMMENT 'NAMED_AND_CAPABILITY (privileged), CAPABILITY_ONLY (standard)'
+    AFTER `allowed_models`;
+```
+
+Handler 在解析请求后校验：如果请求的 model 是具名模型且 Key 的 tier 是 `CAPABILITY_ONLY`，直接返回 403。
+
+---
+
+### 3. 自适应一致性哈希路由
+
+#### 3.1 问题陈述
+
+在能力模型模式下，一个虚拟标签（如 `"text-budget"`）背后对应 N 个物理渠道。若采用传统加权随机路由，同一个 Agent 的连续请求会随机散落到不同上游节点，**上游 GPU 显存级的 Prompt Caching 完全失效**——每次请求都要重新计算 system prompt 和 tools schema 的 KV cache。
+
+#### 3.2 哈希键提取策略
+
+Gateway 在 Filter 链中，**在路由选择之前**，以零拷贝原则从请求上下文中提取 Hash Key。采用双轨组合策略：
+
+**策略 A — 多维复合租户键（优先）**：
+
+检测 HTTP 头部是否包含多智能体上下文标识（如 `X-Agent-Id`、`X-Session-Id`）。若存在，直接拼接：
+
+```
+hashKey = SHA256(tenantId + ":" + agentId + ":" + sessionId)
+```
+
+这确保同一租户内同一 Agent 会话的所有请求锚定在同一物理节点。
+
+**策略 B — 静态前缀固化法（回退）**：
+
+若 HTTP 头部无 Agent 上下文，则从请求 Body 中提取 `system` 消息的 `content` 字段和 `tools` 定义的 JSON 字符串，拼接后计算哈希：
+
+```
+hashKey = SHA256(truncate(systemPrompt, 4096) + ":" + truncate(toolsJSON, 4096))
+```
+
+Agent 的 system prompt 和 tools schema 极其固定且体积庞大（通常 2-8KB），将其作为哈希输入天然实现了相同 Agent 请求的聚合。`truncate` 截断确保哈希计算的 CPU 开销恒定（不随 body 大小线性增长）。
+
+**性能约束**：Body 中提取 system prompt 不能做完整 JSON 解析。使用轻量级字符串扫描——从 `"role":"system"` 开始定位 `"content"` 字段，最多读取 4096 字节即停止。
+
+#### 3.3 哈希环路由算法
+
+```text
+┌─────────────────────────────────────────────────┐
+│            Consistent Hash Ring                   │
+│                                                   │
+│   hash(channel-1, vnode-0) ──► ●                  │
+│   hash(channel-1, vnode-1) ──► ●                  │
+│   hash(channel-1, vnode-2) ──► ●                  │
+│                              ...                  │
+│   hash(channel-2, vnode-0) ──► ●                  │
+│                              ...                  │
+│                                                   │
+│   hash(key) = H ───────────► clockwise(H) → node  │
+└─────────────────────────────────────────────────┘
+```
+
+**参数**：
+
+- 每个物理渠道在环上映射 150 个虚拟节点（vnodes），平衡分布
+- 哈希函数：FNV-1a（比 SHA-256 快 100 倍，分布均匀性对路由足够）
+- 环使用 Sorted Map（`[]ringNode` + `sort.Search`）实现 O(log N) 查找
+
+**路由流程**：
+
+```
+1. 计算 hashKey = extractHashKey(request)
+2. 计算 hashPoint = fnv1a(hashKey)
+3. 环上顺时针查找 >= hashPoint 的第一个虚拟节点
+4. 解析虚拟节点 → 物理 channelId
+5. 检查 channelId 是否熔断(OPEN) 或 在排除列表中
+6. 可用 → 选择该渠道
+7. 不可用 → 顺时针步进到下一个虚拟节点（自动完成 failover，无需重算哈希）
+```
+
+**顺时针步进的关键价值**：当哈希环上指向的渠道发生 429/504 触发熔断时，Gateway 不需要重算 Hash Key，而是顺着环的方向找到下一个健康的虚拟节点。这保证了：（1）大多数相同 Agent 的请求仍然落在同一个渠道（缓存红利最大化）；（2）仅故障渠道的流量被自动迁移到环上最近的相邻渠道（最小扰动）。
+
+#### 3.4 哈希环的本地化构建
+
+Phase 2 中，每个 Gateway 进程独立构建哈希环——从 Redis 读取 `config:model:mappings:{capabilityName}` 后，按启用的渠道列表本地构建 `ConsistentHashRing`。**不需要跨 Gateway 节点的一致性**——同一 (tenant + agent + session) 组合的请求经过同一哈希函数会映射到同一渠道，无论被哪个 Gateway 进程处理。
+
+---
+
+### 4. Phase 2 实现计划
+
+#### Phase 2.1：数据模型升级（Day 1-2）
+
+```
+□ V006 迁移：model_mapping 增加 model_type 字段
+□ V007 迁移：api_key 增加 model_access_tier 字段
+□ Admin: ModelMapping DTO/Entity 扩展 model_type
+□ Admin: ApiKey DTO/Entity 扩展 model_access_tier
+□ Admin: ApiKeyAuthCacheService 将 model_access_tier 写入 Redis ApiKeyContext
+□ 种子数据更新：增加 CAPABILITY 类型的 model_mapping 示例
+```
+
+#### Phase 2.2：Gateway 权限校验 + 模型类型识别（Day 3-4）
+
+```
+□ auth/ApiKeyContext 增加 ModelAccessTier 字段
+□ Handler: 解析请求后，判断 model 是 NAMED 还是 CAPABILITY：
+  - 具名模型：从 model_mapping 查出映射，model_type=NAMED 才允许
+  - 能力标签：从 model_mapping 查出映射，model_type=CAPABILITY
+  - model_type 不匹配：返回 404 + "model_not_found"
+□ Handler: model_type=NAMED 且 Key 的 model_access_tier != NAMED_AND_CAPABILITY → 403
+□ Gateway: ApiKeyContext JSON 反序列化增加 model_access_tier 字段
+```
+
+#### Phase 2.3：哈希键提取（Day 5-6）
+
+```
+□ 新增: gateway/internal/router/hashkey.go
+  - func ExtractHashKey(r *http.Request, body []byte) string
+  - 策略 A: 检测 X-Agent-Id + X-Session-Id header
+  - 策略 B: 从 body []byte 中零拷贝扫描 system prompt + tools
+  - 扫描实现: bytes.Index 定位 "system" → 向前找 "content" → 读最多 4096 字节
+□ 新增: gateway/internal/router/hashkey_test.go
+  - 基于真实 OpenAI/Anthropic body 样本的测试
+  - 验证相同 Agent 不同消息内容产生相同 hashKey
+  - 验证不同 Agent 产生不同 hashKey
+```
+
+#### Phase 2.4：一致性哈希环（Day 7-9）
+
+```
+□ 新增: gateway/internal/router/hashring.go
+  - 实现 ConsistentHashRing struct
+  - Add(channelID, weight, vnodeCount) 
+  - Get(hashKey) → channelID（顺时针查找）
+  - 内部使用 sort.Search + []ringNode
+  - FNV-1a 哈希实现
+□ 新增: gateway/internal/router/hashring_test.go
+  - 测试节点分布均匀性
+  - 测试单节点故障后流量迁移比例
+  - 测试相同 key 始终命中同一节点
+□ 集成到 Router.Route():
+  - 如果 model_type=CAPABILITY → 构建哈希环 → 查环选渠道
+  - Router.cache 缓存哈希环（同 model 的环不变）
+  - 如果 model_type=NAMED → 走现有加权路由逻辑（不变）
+□ Router.Route() 返回结果增加 ModelType 字段供 Proxy 判断
+```
+
+#### Phase 2.5：顺时针步进 Failover（Day 10-11）
+
+```
+□ HashRing 增加 NextHealthy(startNode, excludedSet, isHealthy) 方法
+  - 从 startNode 顺时针遍历环
+  - 跳过熔断的渠道和已失败的渠道
+  - 遍历一圈未找到健康节点 → 返回错误
+□ failoverLoop 中的 resolveRoute:
+  - 能力模型：每次 failover 时调用 NextHealthy +1 步进
+  - 具名模型：保持现有加权排序 + 逐个 try 逻辑不变
+□ 测试：mock 渠道 0 熔断后，哈希环上相邻渠道 1 接收到原属于渠道 0 的流量
+```
+
+#### Phase 2.6：Admin 能力模型管理（Day 12-13）
+
+```
+□ Admin: 能力模型 CRUD View
+  - 创建 Capability 时，关联多个 NAMED 渠道映射
+  - 可视化哈希环的渠道分布
+  - 调整各个渠道在能力模型中的权重
+□ Admin: ApiKey 管理增加 model_access_tier 字段
+  - 创建/编辑 Key 时可选 NAMED_AND_CAPABILITY 或 CAPABILITY_ONLY
+□ Admin: API Key 列表增加 tier 筛选
+```
+
+#### Phase 2.7：联调与压测（Day 14-16）
+
+```
+□ 端到端测试：CAPABILITY 模型 → 哈希路由 → 相同请求锚定到同一渠道
+□ 压力测试：200 并发 CAPABILITY 请求 → 渠道分布符合权重比例
+□ Failover 测试：mock 主渠道熔断 → 顺时针步进到相邻渠道
+□ 缓存效果验证：连续 100 次相同 Agent 请求 → 99% 命中同一渠道
+□ 性能基准：hash key 提取 + 哈希环查找 P99 < 50μs
+```
+
+---
+
+### 5. 关键设计决策
+
+#### 5.1 为什么能力模型用一致性哈希，而不是加权随机？
+
+加权随机在 Prompt Caching 场景中**彻底破坏上游缓存**。一个 Agent 的 system prompt 和 tools schema 通常在 2-8KB，对应的 KV Cache 在上游 GPU 显存中。如果连续请求随机散落到 4 个不同渠道，缓存命中率→0%。一致性哈希以相同 Agent → 相同渠道的确定性路由，将缓存命中率推向接近 100%。
+
+#### 5.2 为什么哈希键用 Header + Body 双重策略，而不是仅用 API Key？
+
+仅用 API Key 做哈希键的问题：一个 API Key 可能被多个 Agent 共享（如同一部门的不同 Agent 应用）。不同 Agent 的 system prompt 完全不同，使用同一物理节点的上游缓存会互相驱逐。将 Agent ID + session 或 system prompt 纳入哈希键，确保 Agent 级别的缓存亲和性。
+
+#### 5.3 为什么不用 Redis 存储哈希环，而是本地构建？
+
+Gateway 进程数通常很少（2-4 个），每个进程独立构建完全一致的内存哈希环——因为都是从同一 Redis key 读取相同的渠道列表。本地构建避免了每次请求都访问 Redis 的开销，哈希环查找是纯内存 O(log N)。渠道配置变更时，本地缓存失效后重建即可。
+
+#### 5.4 顺时针步进 Failover 与传统 Failover Loop 的关系
+
+顺时针步进是**能力模型专属的 Failover 策略**，与传统的 failoverLoop 不冲突：
+
+- 具名模型：UseInitialRoute → streamOnce/syncOnce → fail → resolveRoute 回源 Router 重选（现有逻辑不变）
+- 能力模型：hashRing.Get(hashKey) → streamOnce/syncOnce → fail → hashRing.NextHealthy(currentNode) → 顺时针步进
+
+两者的 exclude 列表和 circuit 回调逻辑完全复用。
+
+#### 5.5 能力模型的计费
+
+能力模型的 `billing_event` 中 `model_name` 仍然是 gateway 侧的虚拟能力标签（如 `"text-budget"`），`model_price` 需要新增 (capabilityLabel, channelId) 维度。这样运营方可以精确知道某个能力标签在某个渠道上的单位成本，用 FinOps 数据指导渠道替换决策。
+
+---
+
+### 6. 文件清单
+
+```
+新增:
+  gateway/internal/router/hashkey.go
+  gateway/internal/router/hashkey_test.go
+  gateway/internal/router/hashring.go
+  gateway/internal/router/hashring_test.go
+  docker/mysql/migrations/V006__model_type_column.sql
+  docker/mysql/migrations/V007__model_access_tier.sql
+  admin/src/main/java/com/arkgateway/admin/gateway/CapabilityCacheService.java
+
+修改:
+  gateway/internal/auth/apikey_context.go  (增加 ModelAccessTier)
+  gateway/internal/router/router.go        (增加 modelType 判断 + 哈希路由分支)
+  gateway/internal/proxy/sse/failover_loop.go (能力模型 Failover 增强)
+  gateway/internal/openai/handler.go        (model_type 校验 + tier 校验)
+  admin/*                                  (ModelMapping/ApiKey DTO/Entity 扩展)
+  admin/gateway/ApiKeyAuthCacheService.java (Redis 缓存增加 tier 字段)
+```
 
 ---
 

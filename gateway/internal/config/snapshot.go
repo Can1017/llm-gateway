@@ -9,6 +9,7 @@ type ModelMappingSnapshot struct {
 	ID                int64  `json:"id"`
 	TenantID          *int64 `json:"tenant_id"`
 	GatewayModelName  string `json:"gateway_model_name"`
+	ModelType         string `json:"model_type"`
 	ChannelID         int64  `json:"channel_id"`
 	UpstreamModelName string `json:"upstream_model_name"`
 	Weight            int    `json:"weight"`

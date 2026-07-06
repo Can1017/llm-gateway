@@ -25,8 +25,9 @@ type ScriptRunner interface {
 }
 
 type Result struct {
-	Allowed bool
-	Current int
+	Allowed      bool
+	Current      int
+	RandomSuffix string
 }
 
 type Limiter struct {
@@ -78,7 +79,35 @@ func (l *Limiter) CheckAndDeduct(ctx context.Context, apiKeyCtx auth.ApiKeyConte
 	if !allowed {
 		return Result{Allowed: false, Current: current}, ErrRateLimitExceeded
 	}
-	return Result{Allowed: true, Current: current}, nil
+	return Result{Allowed: true, Current: current, RandomSuffix: randomSuffix}, nil
+}
+
+func (l *Limiter) ReconcileTPM(ctx context.Context, apiKeyID int64, randomSuffix string, actualTokens int) error {
+	if apiKeyID <= 0 || randomSuffix == "" {
+		return nil
+	}
+	if actualTokens < 0 {
+		actualTokens = 0
+	}
+
+	sha, err := reconcileTPMScriptSHA(ctx, l.runner)
+	if err != nil {
+		return fmt.Errorf("load tpm reconcile script: %w", err)
+	}
+
+	nowMillis := time.Now().UnixMilli()
+	_, err = l.runner.EvalSHA(ctx, sha, []string{
+		tpmRedisKey(apiKeyID),
+	}, randomSuffix,
+		actualTokens,
+		nowMillis,
+		SlidingWindowMillis,
+		KeyTTLSeconds,
+	)
+	if err != nil {
+		return fmt.Errorf("execute tpm reconcile script: %w", err)
+	}
+	return nil
 }
 
 func rpmRedisKey(apiKeyID int64) string {
@@ -127,15 +156,4 @@ func toInt(value interface{}) (int, error) {
 	default:
 		return 0, fmt.Errorf("unsupported numeric type %T", value)
 	}
-}
-
-func EstimateRequestTokens(messagesJSONLen int) int {
-	if messagesJSONLen <= 0 {
-		return 100
-	}
-	estimated := messagesJSONLen / 4
-	if estimated < 100 {
-		return 100
-	}
-	return estimated
 }

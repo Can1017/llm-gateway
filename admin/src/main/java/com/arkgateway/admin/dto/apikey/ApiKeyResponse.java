@@ -10,6 +10,10 @@ public record ApiKeyResponse(
         String billingScope,
         String name,
         String keyPrefix,
+        String allowedModels,
+        String modelAccessTier,
+        Long rateLimitPolicyId,
+        Long modelAccessPolicyId,
         Integer status,
         LocalDateTime expiresAt,
         LocalDateTime createdAt

@@ -57,6 +57,10 @@ Auth → RateLimit → BalancePrecheck → Router/Canary → CircuitBreaker → 
 
 ### SSE proxy invariants
 
+Proxy architecture: **shared `failoverLoop` + two attempt functions** (`streamOnce` / `syncOnce`).
+
+**Streaming (`streamOnce`):**
+
 - Use line-based SSE read (`ReadString('\n')`), not blind `io.Copy`.
 - Call `http.Flusher.Flush()` after each chunk write.
 - Set `DisableCompression: true` on upstream HTTP transport.
@@ -65,12 +69,29 @@ Auth → RateLimit → BalancePrecheck → Router/Canary → CircuitBreaker → 
 - Main goroutine: read upstream → write downstream → light stats only.
 - Token counting / billing assembly: separate goroutine or post-stream, never block flush.
 
+**Non-streaming (`syncOnce`):**
+
+- Use `io.ReadAll` to read the complete upstream response body (non-streaming LLM APIs return a single JSON object).
+- `stream` field in upstream request body is **transparent from the client** (do NOT force `true`).
+- `Accept: application/json` header (not `text/event-stream`).
+- Proxy upstream `Content-Type` and HTTP status code to the client.
+- Extract token `usage` from the complete JSON response body (not from SSE `data:` lines).
+
 ### Failover invariants
 
+**Streaming requests:**
 - **Only first-chunk timeout** triggers seamless failover in Alpha.
 - Flow: close current upstream → pick next CLOSED channel → re-probe → then start client SSE.
 - Do **not** retry same upstream with full timeout again.
 - Do **not** promise mid-stream seamless resume in Alpha (content already sent is irreversible).
+
+**Non-streaming requests:**
+- **HTTP 4xx/5xx, TCP connection failure, or read timeout** triggers failover.
+- Flow: close current upstream → pick next CLOSED channel → retry with new upstream.
+- Upstream response is fully read before proxying to client — no partial content risk.
+
+**Both modes:**
+- Shared `failoverLoop`: resolveRoute (with exclude list) → try (streamOnce / syncOnce) → circuit callback → up to 8 attempts.
 - Log failover to console + `failover_events`; annotate `request_logs` with `upstream_source` and `failover`.
 
 ### Circuit breaker
@@ -89,9 +110,13 @@ Auth → RateLimit → BalancePrecheck → Router/Canary → CircuitBreaker → 
 ## Rate Limit & Quota
 
 - Dimensions: RPM, TPM, daily request, daily token; all scoped to **api_key_id**.
+- Two-phase TPM:
+  1. **Pre-deduct** (before upstream): estimate tokens via `messagesJSONLen / 4`, ZADD to window with `{nowMs}:{randomSuffix}:{estimatedTokens}` member.
+  2. **Reconcile** (after stream): locate the member by `randomSuffix`, ZREM old → ZADD new with `{nowMs}:{randomSuffix}:{actualTokens}` from upstream `usage`.
+  - The `randomSuffix` ties the two phases together; if the member already expired from the sliding window, reconcile is a no-op.
 - Use **Redis Lua** for atomic check-and-deduct across Gateway replicas.
 - Reject before upstream call: `429` + `Retry-After` for rate limit; `402` (or agreed code) for balance.
-- TPM: pre-hold estimated input tokens; reconcile after stream `usage`.
+- RPM is always exact (counts requests, not tokens) — no reconcile needed.
 
 Redis key prefix (do not invent new patterns without updating docs):
 

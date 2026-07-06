@@ -27,9 +27,13 @@ var (
 )
 
 type Request struct {
-	GatewayModelName string
-	TenantID         int64
-	ForceCanary      bool
+	GatewayModelName      string
+	TenantID              int64
+	ForceCanary           bool
+	ExcludeChannelIDs     []int64
+	HashKey               string
+	FailoverStep          bool // when true, step the hash ring from FailoverFromRingIndex
+	FailoverFromRingIndex int
 }
 
 type Router struct {
@@ -66,14 +70,35 @@ func (r *Router) Route(ctx context.Context, req Request) (context.Context, Chann
 		return ctx, ChannelRoute{}, ErrModelNotRoutable
 	}
 
-	candidates, err := r.rankMappings(req, mappings)
+	modelType, err := resolveModelType(req.TenantID, mappings)
 	if err != nil {
 		return ctx, ChannelRoute{}, err
 	}
 
+	if modelType == config.ModelTypeCapability {
+		candidates, err := r.capabilityCandidates(req, mappings, modelType)
+		if err != nil {
+			return ctx, ChannelRoute{}, err
+		}
+		return r.routeCapability(ctx, req, candidates, modelType)
+	}
+
+	candidates, err := r.rankMappings(req, mappings, modelType)
+	if err != nil {
+		return ctx, ChannelRoute{}, err
+	}
+	return r.routeNamed(ctx, req, candidates, modelType)
+}
+
+func (r *Router) routeNamed(
+	ctx context.Context,
+	req Request,
+	candidates []config.ModelMappingSnapshot,
+	modelType string,
+) (context.Context, ChannelRoute, error) {
 	var lastErr error
 	for _, mapping := range candidates {
-		route, err := r.buildRoute(ctx, mapping)
+		route, err := r.buildRoute(ctx, mapping, modelType, req.HashKey)
 		if err == nil {
 			return WithChannelRoute(ctx, route), route, nil
 		}
@@ -88,7 +113,152 @@ func (r *Router) Route(ctx context.Context, req Request) (context.Context, Chann
 	return ctx, ChannelRoute{}, ErrNoAvailableChannel
 }
 
-func (r *Router) buildRoute(ctx context.Context, mapping config.ModelMappingSnapshot) (ChannelRoute, error) {
+func (r *Router) routeCapability(
+	ctx context.Context,
+	req Request,
+	candidates []config.ModelMappingSnapshot,
+	modelType string,
+) (context.Context, ChannelRoute, error) {
+	if len(candidates) == 0 {
+		return ctx, ChannelRoute{}, ErrNoAvailableChannel
+	}
+
+	mappingByChannel := make(map[int64]config.ModelMappingSnapshot, len(candidates))
+	for _, mapping := range candidates {
+		mappingByChannel[mapping.ChannelID] = mapping
+	}
+
+	ring := r.cache.GetHashRing(req.GatewayModelName, candidates)
+	skip := r.capabilitySkipFunc(req)
+	tried := excludedChannelSet(req.ExcludeChannelIDs)
+	if tried == nil {
+		tried = make(map[int64]struct{})
+	}
+	isHealthy := r.capabilityHealthyFunc()
+
+	var channelID int64
+	var ringIndex int
+	var ok bool
+
+	if req.FailoverStep {
+		var err error
+		channelID, ringIndex, err = ring.NextHealthy(req.FailoverFromRingIndex, tried, isHealthy)
+		if err != nil {
+			return ctx, ChannelRoute{}, ErrNoAvailableChannel
+		}
+	} else {
+		channelID, ringIndex, ok = ring.GetWithIndex(req.HashKey, skip)
+		if !ok {
+			return ctx, ChannelRoute{}, ErrNoAvailableChannel
+		}
+	}
+
+	maxAttempts := len(mappingByChannel)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			var err error
+			channelID, ringIndex, err = ring.NextHealthy(ringIndex, tried, isHealthy)
+			if err != nil {
+				return ctx, ChannelRoute{}, ErrNoAvailableChannel
+			}
+		}
+
+		mapping, ok := mappingByChannel[channelID]
+		if !ok {
+			tried[channelID] = struct{}{}
+			continue
+		}
+
+		route, err := r.buildRoute(ctx, mapping, modelType, req.HashKey)
+		if err == nil {
+			route.RingIndex = ringIndex
+			return WithChannelRoute(ctx, route), route, nil
+		}
+		if !isRecoverableRouteError(err) {
+			return ctx, ChannelRoute{}, err
+		}
+		tried[channelID] = struct{}{}
+	}
+
+	return ctx, ChannelRoute{}, ErrNoAvailableChannel
+}
+
+func (r *Router) capabilitySkipFunc(req Request) func(int64) bool {
+	return func(channelID int64) bool {
+		if req.isExcluded(channelID) {
+			return true
+		}
+		return r.circuits != nil && r.circuits.IsOpen(channelID)
+	}
+}
+
+func (r *Router) capabilityHealthyFunc() func(int64) bool {
+	return func(channelID int64) bool {
+		if r.circuits == nil {
+			return true
+		}
+		return !r.circuits.IsOpen(channelID)
+	}
+}
+
+func excludedChannelSet(ids []int64) map[int64]struct{} {
+	if len(ids) == 0 {
+		return nil
+	}
+	set := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		set[id] = struct{}{}
+	}
+	return set
+}
+
+func (r *Router) capabilityCandidates(
+	req Request,
+	mappings []config.ModelMappingSnapshot,
+	modelType string,
+) ([]config.ModelMappingSnapshot, error) {
+	eligible := make([]config.ModelMappingSnapshot, 0, len(mappings))
+	for _, mapping := range mappings {
+		if !mappingEligible(req.TenantID, mapping) {
+			continue
+		}
+		if mapping.Status == config.StatusDisabled {
+			continue
+		}
+		if !mappingMatchesModelType(mapping, modelType) {
+			continue
+		}
+		eligible = append(eligible, mapping)
+	}
+	if len(eligible) == 0 {
+		return nil, ErrNoAvailableChannel
+	}
+
+	pool := eligible
+	if !req.ForceCanary {
+		stable := filterMappingsByCanary(eligible, false)
+		canary := filterMappingsByCanary(eligible, true)
+		if len(canary) > 0 && shouldUseCanaryPool(canary, r.randIntn) {
+			pool = canary
+		} else if len(stable) > 0 {
+			pool = stable
+		}
+	} else {
+		canary := filterMappingsByCanary(eligible, true)
+		if len(canary) > 0 {
+			pool = canary
+		}
+	}
+
+	return pool, nil
+}
+
+func (r *Router) buildRoute(
+	ctx context.Context,
+	mapping config.ModelMappingSnapshot,
+	modelType string,
+	hashKey string,
+) (ChannelRoute, error) {
 	channelSnapshot, err := r.cache.GetChannel(ctx, r.loader, mapping.ChannelID)
 	if err != nil {
 		return ChannelRoute{}, err
@@ -117,6 +287,8 @@ func (r *Router) buildRoute(ctx context.Context, mapping config.ModelMappingSnap
 		UpstreamKey:         upstreamKey.UpstreamKey,
 		UpstreamKeyPrefix:   upstreamKey.KeyPrefix,
 		UpstreamModelName:   mapping.UpstreamModelName,
+		ModelType:           modelType,
+		HashKey:             hashKey,
 		FirstChunkTimeoutMs: defaultTimeout(channelSnapshot.FirstChunkTimeoutMs, defaultFirstChunkTimeoutMs),
 		ConnectTimeoutMs:    defaultTimeout(channelSnapshot.ConnectTimeoutMs, defaultConnectTimeoutMs),
 		ReadTimeoutMs:       defaultTimeout(channelSnapshot.ReadTimeoutMs, defaultReadTimeoutMs),
@@ -132,6 +304,7 @@ func isRecoverableRouteError(err error) bool {
 func (r *Router) rankMappings(
 	req Request,
 	mappings []config.ModelMappingSnapshot,
+	modelType string,
 ) ([]config.ModelMappingSnapshot, error) {
 	eligible := make([]config.ModelMappingSnapshot, 0, len(mappings))
 	for _, mapping := range mappings {
@@ -141,7 +314,13 @@ func (r *Router) rankMappings(
 		if mapping.Status == config.StatusDisabled {
 			continue
 		}
+		if !mappingMatchesModelType(mapping, modelType) {
+			continue
+		}
 		if r.circuits != nil && r.circuits.IsOpen(mapping.ChannelID) {
+			continue
+		}
+		if req.isExcluded(mapping.ChannelID) {
 			continue
 		}
 		eligible = append(eligible, mapping)
@@ -182,6 +361,15 @@ func sortMappingsByWeight(mappings []config.ModelMappingSnapshot) []config.Model
 		}
 	}
 	return sorted
+}
+
+func (req Request) isExcluded(channelID int64) bool {
+	for _, excludedID := range req.ExcludeChannelIDs {
+		if excludedID == channelID {
+			return true
+		}
+	}
+	return false
 }
 
 func mappingEligible(tenantID int64, mapping config.ModelMappingSnapshot) bool {

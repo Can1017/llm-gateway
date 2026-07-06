@@ -13,6 +13,7 @@ public record ApiKeyContext(
         Integer status,
         String keyPrefix,
         ApiKeyRateLimitPolicy rateLimitPolicy,
-        String allowedModels
+        String allowedModels,
+        String modelAccessTier
 ) {
 }

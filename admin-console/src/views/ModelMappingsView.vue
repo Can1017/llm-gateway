@@ -25,7 +25,7 @@ import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { useDebugPanel } from '@/composables/useDebugPanel'
 import type { ModelMappingResponse } from '@/types/entities'
-import { entityStatusNameOptions, statusOptions } from '@/utils/constants'
+import { entityStatusNameOptions, modelTypeLabel, modelTypeOptions, statusOptions } from '@/utils/constants'
 
 const message = useMessage()
 const dialog = useDialog()
@@ -39,6 +39,7 @@ const editing = ref<ModelMappingResponse | null>(null)
 
 const filters = reactive({
   gatewayModelName: '',
+  modelType: null as string | null,
   channelId: null as number | null,
   status: null as number | null,
   pageNo: 1,
@@ -58,6 +59,7 @@ const form = reactive({
 const columns: DataTableColumns<ModelMappingResponse> = [
   { title: 'ID', key: 'id', width: 70 },
   { title: 'Gateway 模型', key: 'gatewayModelName' },
+  { title: '类型', key: 'modelType', width: 110, render: (row) => modelTypeLabel(row.modelType) },
   { title: '上游模型', key: 'upstreamModelName' },
   { title: '渠道 ID', key: 'channelId', width: 80 },
   { title: '租户 ID', key: 'tenantId', width: 80 },
@@ -87,6 +89,7 @@ async function loadData() {
   try {
     const result = await listModelMappings({
       gatewayModelName: filters.gatewayModelName || undefined,
+      modelType: filters.modelType ?? undefined,
       channelId: filters.channelId ?? undefined,
       status: filters.status ?? undefined,
       pageNo: filters.pageNo,
@@ -188,6 +191,7 @@ onMounted(loadData)
 
     <n-space style="margin-bottom: 12px">
       <n-input v-model:value="filters.gatewayModelName" placeholder="Gateway 模型名" clearable style="width: 180px" />
+      <n-select v-model:value="filters.modelType" :options="modelTypeOptions" placeholder="模型类型" clearable style="width: 160px" />
       <n-input-number v-model:value="filters.channelId" placeholder="渠道 ID" clearable style="width: 140px" />
       <n-select v-model:value="filters.status" :options="statusOptions" placeholder="状态" clearable style="width: 120px" />
       <n-button @click="() => { filters.pageNo = 1; loadData() }">查询</n-button>

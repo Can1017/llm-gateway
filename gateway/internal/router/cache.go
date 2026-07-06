@@ -15,6 +15,7 @@ type ConfigLoader interface {
 
 type LocalCache struct {
 	modelMappings sync.Map
+	hashRings     sync.Map
 	channels      sync.Map
 }
 
@@ -48,6 +49,16 @@ func (c *LocalCache) GetModelMappings(
 	return mappings, nil
 }
 
+func (c *LocalCache) GetHashRing(gatewayModelName string, mappings []config.ModelMappingSnapshot) *ConsistentHashRing {
+	if value, ok := c.hashRings.Load(gatewayModelName); ok {
+		return value.(*ConsistentHashRing)
+	}
+
+	ring := BuildHashRingFromMappings(mappings)
+	c.hashRings.Store(gatewayModelName, ring)
+	return ring
+}
+
 func (c *LocalCache) GetChannel(
 	ctx context.Context,
 	loader ConfigLoader,
@@ -77,13 +88,44 @@ func (c *LocalCache) GetChannel(
 
 func (c *LocalCache) InvalidateModelMappings(gatewayModelName string) {
 	c.modelMappings.Delete(gatewayModelName)
+	c.hashRings.Delete(gatewayModelName)
+}
+
+func (c *LocalCache) InvalidateAllModelMappings() {
+	c.modelMappings = sync.Map{}
+	c.hashRings = sync.Map{}
 }
 
 func (c *LocalCache) InvalidateChannel(channelID int64) {
 	c.channels.Delete(channelID)
 }
 
+// RingLenForTest returns cached hash ring vnode count for diagnostics in tests.
+func (c *LocalCache) RingLenForTest(gatewayModelName string) int {
+	if value, ok := c.hashRings.Load(gatewayModelName); ok {
+		return value.(*ConsistentHashRing).Len()
+	}
+	return -1
+}
+
+// LookupRingGet returns the channel selected by the cached hash ring for diagnostics.
+func (c *LocalCache) LookupRingGet(gatewayModelName, hashKey string) (int64, bool) {
+	if value, ok := c.hashRings.Load(gatewayModelName); ok {
+		return value.(*ConsistentHashRing).Get(hashKey)
+	}
+	return 0, false
+}
+
+// getHashRingForTest returns the cached ring instance for diagnostics.
+func (c *LocalCache) getHashRingForTest(gatewayModelName string) *ConsistentHashRing {
+	if value, ok := c.hashRings.Load(gatewayModelName); ok {
+		return value.(*ConsistentHashRing)
+	}
+	return nil
+}
+
 func (c *LocalCache) Clear() {
 	c.modelMappings = sync.Map{}
+	c.hashRings = sync.Map{}
 	c.channels = sync.Map{}
 }

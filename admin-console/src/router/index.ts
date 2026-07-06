@@ -55,6 +55,18 @@ const router = createRouter({
           meta: { roles: ['SUPER_ADMIN', 'TENANT_ADMIN'], title: '部门' },
         },
         {
+          path: 'rate-limit-policies',
+          name: 'rate-limit-policies',
+          component: () => import('@/views/RateLimitPoliciesView.vue'),
+          meta: { roles: ['SUPER_ADMIN', 'TENANT_ADMIN'], title: '限流策略' },
+        },
+        {
+          path: 'model-access-policies',
+          name: 'model-access-policies',
+          component: () => import('@/views/ModelAccessPoliciesView.vue'),
+          meta: { roles: ['SUPER_ADMIN', 'TENANT_ADMIN'], title: '模型访问策略' },
+        },
+        {
           path: 'channels',
           name: 'channels',
           component: () => import('@/views/ChannelsView.vue'),
@@ -71,6 +83,12 @@ const router = createRouter({
           name: 'model-mappings',
           component: () => import('@/views/ModelMappingsView.vue'),
           meta: { roles: ['SUPER_ADMIN'], title: '模型映射' },
+        },
+        {
+          path: 'capability-models',
+          name: 'capability-models',
+          component: () => import('@/views/CapabilityModelsView.vue'),
+          meta: { roles: ['SUPER_ADMIN'], title: '能力模型' },
         },
         {
           path: 'model-prices',

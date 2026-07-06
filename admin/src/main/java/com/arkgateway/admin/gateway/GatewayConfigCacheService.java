@@ -5,6 +5,7 @@ import com.arkgateway.admin.entity.Channel;
 import com.arkgateway.admin.entity.ChannelApiKey;
 import com.arkgateway.admin.entity.ModelMapping;
 import com.arkgateway.admin.entity.ModelPrice;
+import com.arkgateway.admin.enums.ModelType;
 import com.arkgateway.admin.exception.AdminException;
 import com.arkgateway.admin.security.UpstreamKeyCryptoService;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -96,10 +97,15 @@ public class GatewayConfigCacheService {
     }
 
     private ModelMappingSnapshot toModelMappingSnapshot(ModelMapping mapping) {
+        String modelType = mapping.getModelType();
+        if (modelType == null || modelType.isBlank()) {
+            modelType = ModelType.NAMED.name();
+        }
         return new ModelMappingSnapshot(
                 mapping.getId(),
                 mapping.getTenantId(),
                 mapping.getGatewayModelName(),
+                modelType,
                 mapping.getChannelId(),
                 mapping.getUpstreamModelName(),
                 mapping.getWeight(),
@@ -154,6 +160,7 @@ public class GatewayConfigCacheService {
             Long id,
             Long tenantId,
             String gatewayModelName,
+            String modelType,
             Long channelId,
             String upstreamModelName,
             Integer weight,

@@ -20,13 +20,22 @@ export const useAuthStore = defineStore('auth', () => {
   const isSuperAdmin = computed(() => user.value?.role === 'SUPER_ADMIN')
   const tenantId = computed(() => user.value?.tenantId ?? null)
 
+  let loginInFlight: Promise<LoginResponse> | null = null
+
   async function login(payload: LoginRequest) {
-    const result = await loginApi(payload)
-    token.value = result.token
-    user.value = result
-    setToken(result.token)
-    setStoredUser(result)
-    return result
+    if (loginInFlight) {
+      return loginInFlight
+    }
+    loginInFlight = loginApi(payload).then((result) => {
+      token.value = result.token
+      user.value = result
+      setToken(result.token)
+      setStoredUser(result)
+      return result
+    }).finally(() => {
+      loginInFlight = null
+    })
+    return loginInFlight
   }
 
   function logout() {

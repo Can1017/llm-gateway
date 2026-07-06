@@ -1,28 +1,37 @@
 package com.arkgateway.admin.service.impl;
 
 import com.arkgateway.admin.common.AdminUserContext;
+import com.arkgateway.admin.common.PageResult;
+import com.arkgateway.admin.dto.apikey.ApiKeyQuery;
 import com.arkgateway.admin.dto.apikey.ApiKeyRateLimitResponse;
 import com.arkgateway.admin.dto.apikey.ApiKeyResponse;
 import com.arkgateway.admin.dto.apikey.CreateApiKeyRequest;
 import com.arkgateway.admin.dto.apikey.CreateApiKeyResult;
 import com.arkgateway.admin.dto.apikey.UpdateApiKeyRateLimitRequest;
+import com.arkgateway.admin.dto.apikey.UpdateApiKeyRequest;
 import com.arkgateway.admin.entity.ApiKey;
 import com.arkgateway.admin.entity.ApiKeyRateLimit;
 import com.arkgateway.admin.entity.Department;
 import com.arkgateway.admin.entity.InternalUser;
+import com.arkgateway.admin.entity.ModelAccessPolicy;
+import com.arkgateway.admin.entity.RateLimitPolicy;
 import com.arkgateway.admin.entity.Tenant;
 import com.arkgateway.admin.enums.AdminRole;
 import com.arkgateway.admin.enums.BillingScope;
 import com.arkgateway.admin.enums.EntityStatus;
+import com.arkgateway.admin.enums.ModelAccessTier;
 import com.arkgateway.admin.exception.AdminException;
 import com.arkgateway.admin.gateway.ApiKeyAuthCacheService;
 import com.arkgateway.admin.mapper.ApiKeyMapper;
 import com.arkgateway.admin.mapper.ApiKeyRateLimitMapper;
 import com.arkgateway.admin.mapper.DepartmentMapper;
 import com.arkgateway.admin.mapper.InternalUserMapper;
+import com.arkgateway.admin.mapper.ModelAccessPolicyMapper;
+import com.arkgateway.admin.mapper.RateLimitPolicyMapper;
 import com.arkgateway.admin.mapper.TenantMapper;
 import com.arkgateway.admin.service.ApiKeyService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -33,6 +42,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 
 @Slf4j
@@ -52,6 +62,8 @@ public class ApiKeyServiceImpl implements ApiKeyService {
     private final DepartmentMapper departmentMapper;
     private final InternalUserMapper internalUserMapper;
     private final ApiKeyAuthCacheService apiKeyAuthCacheService;
+    private final RateLimitPolicyMapper rateLimitPolicyMapper;
+    private final ModelAccessPolicyMapper modelAccessPolicyMapper;
 
     public ApiKeyServiceImpl(
             ApiKeyMapper apiKeyMapper,
@@ -59,13 +71,17 @@ public class ApiKeyServiceImpl implements ApiKeyService {
             TenantMapper tenantMapper,
             DepartmentMapper departmentMapper,
             InternalUserMapper internalUserMapper,
-            ApiKeyAuthCacheService apiKeyAuthCacheService) {
+            ApiKeyAuthCacheService apiKeyAuthCacheService,
+            RateLimitPolicyMapper rateLimitPolicyMapper,
+            ModelAccessPolicyMapper modelAccessPolicyMapper) {
         this.apiKeyMapper = apiKeyMapper;
         this.apiKeyRateLimitMapper = apiKeyRateLimitMapper;
         this.tenantMapper = tenantMapper;
         this.departmentMapper = departmentMapper;
         this.internalUserMapper = internalUserMapper;
         this.apiKeyAuthCacheService = apiKeyAuthCacheService;
+        this.rateLimitPolicyMapper = rateLimitPolicyMapper;
+        this.modelAccessPolicyMapper = modelAccessPolicyMapper;
     }
 
     @Override
@@ -87,6 +103,8 @@ public class ApiKeyServiceImpl implements ApiKeyService {
         if (request.userId() != null) {
             validateUserBelongsToTenant(tenantId, request.userId());
         }
+        validateRateLimitPolicy(tenantId, request.rateLimitPolicyId());
+        validateModelAccessPolicy(tenantId, request.modelAccessPolicyId());
 
         String plaintextKey = generatePlaintextKey();
         String keyHash = sha256Hex(plaintextKey);
@@ -100,16 +118,28 @@ public class ApiKeyServiceImpl implements ApiKeyService {
         apiKey.setName(request.name().trim());
         apiKey.setKeyPrefix(keyPrefix);
         apiKey.setKeyHash(keyHash);
+        apiKey.setAllowedModels(request.allowedModels());
+        apiKey.setModelAccessTier(resolveModelAccessTier(request.modelAccessTier()));
+        apiKey.setRateLimitPolicyId(request.rateLimitPolicyId());
+        apiKey.setModelAccessPolicyId(request.modelAccessPolicyId());
         apiKey.setStatus(EntityStatus.ENABLED.getCode());
         apiKeyMapper.insert(apiKey);
 
         ApiKeyRateLimit rateLimit = new ApiKeyRateLimit();
         rateLimit.setApiKeyId(apiKey.getId());
-        rateLimit.setRpmLimit(DEFAULT_RPM_LIMIT);
-        rateLimit.setTpmLimit(DEFAULT_TPM_LIMIT);
-        rateLimit.setDailyReqLimit(UNLIMITED);
-        rateLimit.setDailyTokenLimit(UNLIMITED);
-        rateLimit.setConcurrentLimit(0);
+        if (request.rateLimitPolicyId() != null) {
+            rateLimit.setRpmLimit(request.rpmLimit());
+            rateLimit.setTpmLimit(request.tpmLimit());
+            rateLimit.setDailyReqLimit(request.dailyReqLimit());
+            rateLimit.setDailyTokenLimit(request.dailyTokenLimit());
+            rateLimit.setConcurrentLimit(request.concurrentLimit());
+        } else {
+            rateLimit.setRpmLimit(request.rpmLimit() != null ? request.rpmLimit() : DEFAULT_RPM_LIMIT);
+            rateLimit.setTpmLimit(request.tpmLimit() != null ? request.tpmLimit() : DEFAULT_TPM_LIMIT);
+            rateLimit.setDailyReqLimit(request.dailyReqLimit() != null ? request.dailyReqLimit() : UNLIMITED);
+            rateLimit.setDailyTokenLimit(request.dailyTokenLimit() != null ? request.dailyTokenLimit() : UNLIMITED);
+            rateLimit.setConcurrentLimit(request.concurrentLimit() != null ? request.concurrentLimit() : 0);
+        }
         rateLimit.setStatus(EntityStatus.ENABLED.getCode());
         apiKeyRateLimitMapper.insert(rateLimit);
 
@@ -125,6 +155,82 @@ public class ApiKeyServiceImpl implements ApiKeyService {
         ApiKey apiKey = requireApiKey(id);
         assertCanAccessTenant(operator, apiKey.getTenantId());
         return toResponse(apiKey);
+    }
+
+    @Override
+    public PageResult<ApiKeyResponse> list(ApiKeyQuery query, AdminUserContext operator) {
+        assertCanAccessTenant(operator, query.tenantId());
+
+        LambdaQueryWrapper<ApiKey> wrapper = new LambdaQueryWrapper<ApiKey>()
+                .eq(ApiKey::getTenantId, query.tenantId())
+                .orderByDesc(ApiKey::getCreatedAt);
+        if (query.modelAccessTier() != null) {
+            wrapper.eq(ApiKey::getModelAccessTier, query.modelAccessTier().name());
+        }
+
+        Page<ApiKey> page = apiKeyMapper.selectPage(new Page<>(query.pageNo(), query.pageSize()), wrapper);
+        List<ApiKeyResponse> records = page.getRecords().stream()
+                .map(this::toResponse)
+                .toList();
+        return new PageResult<>(page.getTotal(), page.getCurrent(), page.getSize(), records);
+    }
+
+    @Override
+    @Transactional
+    public ApiKeyResponse update(Long id, UpdateApiKeyRequest request, AdminUserContext operator) {
+        ApiKey apiKey = requireApiKey(id);
+        assertCanAccessTenant(operator, apiKey.getTenantId());
+
+        ApiKey update = new ApiKey();
+        update.setId(apiKey.getId());
+        update.setModelAccessTier(request.modelAccessTier().name());
+        apiKeyMapper.updateById(update);
+
+        apiKey.setModelAccessTier(request.modelAccessTier().name());
+        if (Objects.equals(apiKey.getStatus(), EntityStatus.ENABLED.getCode())) {
+            apiKeyAuthCacheService.cacheEnabledKey(apiKey, requireRateLimit(id));
+        }
+        log.info("Gateway API key updated: id={}, modelAccessTier={}, by={}",
+                id, request.modelAccessTier(), operator.username());
+        return toResponse(requireApiKey(id));
+    }
+
+    @Override
+    public List<ApiKeyResponse> listByRateLimitPolicy(Long policyId, AdminUserContext operator) {
+        RateLimitPolicy policy = rateLimitPolicyMapper.selectById(policyId);
+        if (policy == null) {
+            throw new AdminException(
+                    HttpStatus.NOT_FOUND.value(),
+                    "rate_limit_policy_not_found",
+                    "Rate limit policy not found"
+            );
+        }
+        assertCanAccessTenant(operator, policy.getTenantId());
+        return apiKeyMapper.selectList(new LambdaQueryWrapper<ApiKey>()
+                        .eq(ApiKey::getRateLimitPolicyId, policyId)
+                        .orderByDesc(ApiKey::getCreatedAt))
+                .stream()
+                .map(this::toResponse)
+                .toList();
+    }
+
+    @Override
+    public List<ApiKeyResponse> listByModelAccessPolicy(Long policyId, AdminUserContext operator) {
+        ModelAccessPolicy policy = modelAccessPolicyMapper.selectById(policyId);
+        if (policy == null) {
+            throw new AdminException(
+                    HttpStatus.NOT_FOUND.value(),
+                    "model_access_policy_not_found",
+                    "Model access policy not found"
+            );
+        }
+        assertCanAccessTenant(operator, policy.getTenantId());
+        return apiKeyMapper.selectList(new LambdaQueryWrapper<ApiKey>()
+                        .eq(ApiKey::getModelAccessPolicyId, policyId)
+                        .orderByDesc(ApiKey::getCreatedAt))
+                .stream()
+                .map(this::toResponse)
+                .toList();
     }
 
     @Override
@@ -298,6 +404,42 @@ public class ApiKeyServiceImpl implements ApiKeyService {
         }
     }
 
+    private void validateRateLimitPolicy(Long tenantId, Long policyId) {
+        if (policyId == null) {
+            return;
+        }
+        RateLimitPolicy policy = rateLimitPolicyMapper.selectById(policyId);
+        if (policy == null
+                || !Objects.equals(policy.getTenantId(), tenantId)
+                || !Objects.equals(policy.getIsEnabled(), EntityStatus.ENABLED.getCode())) {
+            throw new AdminException(
+                    HttpStatus.BAD_REQUEST.value(),
+                    "rate_limit_policy_not_found",
+                    "Rate limit policy not found in tenant or disabled"
+            );
+        }
+    }
+
+    private void validateModelAccessPolicy(Long tenantId, Long policyId) {
+        if (policyId == null) {
+            return;
+        }
+        ModelAccessPolicy policy = modelAccessPolicyMapper.selectById(policyId);
+        if (policy == null
+                || !Objects.equals(policy.getTenantId(), tenantId)
+                || !Objects.equals(policy.getIsEnabled(), EntityStatus.ENABLED.getCode())) {
+            throw new AdminException(
+                    HttpStatus.BAD_REQUEST.value(),
+                    "model_access_policy_not_found",
+                    "Model access policy not found in tenant or disabled"
+            );
+        }
+    }
+
+    private String resolveModelAccessTier(ModelAccessTier tier) {
+        return tier != null ? tier.name() : ModelAccessTier.CAPABILITY_ONLY.name();
+    }
+
     private ApiKeyResponse toResponse(ApiKey apiKey) {
         return new ApiKeyResponse(
                 apiKey.getId(),
@@ -307,6 +449,12 @@ public class ApiKeyServiceImpl implements ApiKeyService {
                 apiKey.getBillingScope(),
                 apiKey.getName(),
                 apiKey.getKeyPrefix(),
+                apiKey.getAllowedModels(),
+                apiKey.getModelAccessTier() != null
+                        ? apiKey.getModelAccessTier()
+                        : ModelAccessTier.CAPABILITY_ONLY.name(),
+                apiKey.getRateLimitPolicyId(),
+                apiKey.getModelAccessPolicyId(),
                 apiKey.getStatus(),
                 apiKey.getExpiresAt(),
                 apiKey.getCreatedAt()

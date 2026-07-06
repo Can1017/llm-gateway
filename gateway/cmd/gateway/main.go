@@ -12,7 +12,10 @@ import (
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/balance"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/config"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/openai"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/proxy/sse"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 	"github.com/Always-Swiftie/ArkGateway/gateway/store"
@@ -34,10 +37,27 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", healthHandler)
 	mux.HandleFunc("GET /ready", readyHandler)
+	gatewayLogger := observability.NewJSONLogger(os.Stdout)
 	rateLimiter := ratelimit.NewLimiter(redisStore)
 	balancePrecheck := balance.NewPrecheck(redisStore)
-	channelRouter := router.New(redisStore, circuitbreaker.NewRegistry())
-	mux.HandleFunc("POST /v1/chat/completions", openai.NewHandler(log.Default(), redisStore, rateLimiter, balancePrecheck, channelRouter).ChatCompletions)
+	circuitRegistry := circuitbreaker.NewRegistry()
+	channelRouter := router.New(redisStore, circuitRegistry)
+	configSyncHandler := config.NewSyncHandler(channelRouter.Cache(), log.Default())
+	configSubscriber := config.NewSubscriber(redisStore, configSyncHandler, log.Default())
+	syncCtx, stopConfigSync := context.WithCancel(context.Background())
+	defer stopConfigSync()
+	go func() {
+		if err := configSubscriber.Run(syncCtx); err != nil && err != context.Canceled {
+			log.Printf("config sync subscriber stopped: %v", err)
+		}
+	}()
+	sseProxy := sse.NewProxy(sse.Options{
+		Router:    channelRouter,
+		Circuits:  circuitRegistry,
+		Logger:    gatewayLogger,
+		RateLimit: rateLimiter,
+	})
+	mux.HandleFunc("POST /v1/chat/completions", openai.NewHandler(gatewayLogger, redisStore, rateLimiter, balancePrecheck, channelRouter, sseProxy).ChatCompletions)
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -55,6 +75,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
+	stopConfigSync()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

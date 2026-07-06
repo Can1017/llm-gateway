@@ -11,6 +11,7 @@ import com.arkgateway.admin.entity.ModelMapping;
 import com.arkgateway.admin.entity.Tenant;
 import com.arkgateway.admin.enums.AdminRole;
 import com.arkgateway.admin.enums.EntityStatus;
+import com.arkgateway.admin.enums.ModelType;
 import com.arkgateway.admin.exception.AdminException;
 import com.arkgateway.admin.gateway.GatewayConfigCacheService;
 import com.arkgateway.admin.gateway.GatewayConfigNotifier;
@@ -63,6 +64,7 @@ public class ModelMappingServiceImpl implements ModelMappingService {
         ModelMapping mapping = new ModelMapping();
         mapping.setTenantId(request.tenantId());
         mapping.setGatewayModelName(request.gatewayModelName().trim());
+        mapping.setModelType(resolveModelType(request.gatewayModelName(), request.modelType()).name());
         mapping.setChannelId(request.channelId());
         mapping.setUpstreamModelName(request.upstreamModelName().trim());
         mapping.setWeight(request.weight() == null ? DEFAULT_WEIGHT : request.weight());
@@ -95,6 +97,9 @@ public class ModelMappingServiceImpl implements ModelMappingService {
         if (StringUtils.hasText(query.gatewayModelName())) {
             wrapper.eq(ModelMapping::getGatewayModelName, query.gatewayModelName().trim());
         }
+        if (StringUtils.hasText(query.modelType())) {
+            wrapper.eq(ModelMapping::getModelType, query.modelType().trim());
+        }
         if (query.channelId() != null) {
             wrapper.eq(ModelMapping::getChannelId, query.channelId());
         }
@@ -124,6 +129,9 @@ public class ModelMappingServiceImpl implements ModelMappingService {
         }
         if (StringUtils.hasText(request.gatewayModelName())) {
             mapping.setGatewayModelName(request.gatewayModelName().trim());
+        }
+        if (request.modelType() != null) {
+            mapping.setModelType(resolveModelType(mapping.getGatewayModelName(), request.modelType()).name());
         }
         if (request.channelId() != null) {
             requireEnabledChannel(request.channelId());
@@ -206,11 +214,31 @@ public class ModelMappingServiceImpl implements ModelMappingService {
         }
     }
 
+    private ModelType resolveModelType(String gatewayModelName, ModelType requested) {
+        String normalizedName = gatewayModelName.trim();
+        ModelMapping existing = modelMappingMapper.selectOne(new LambdaQueryWrapper<ModelMapping>()
+                .eq(ModelMapping::getGatewayModelName, normalizedName)
+                .last("LIMIT 1"));
+        if (existing != null && StringUtils.hasText(existing.getModelType())) {
+            ModelType existingType = ModelType.valueOf(existing.getModelType());
+            if (requested != null && requested != existingType) {
+                throw new AdminException(
+                        HttpStatus.BAD_REQUEST.value(),
+                        "model_type_conflict",
+                        "All mappings for the same gateway model must share the same model_type"
+                );
+            }
+            return existingType;
+        }
+        return requested != null ? requested : ModelType.NAMED;
+    }
+
     private ModelMappingResponse toResponse(ModelMapping mapping) {
         return new ModelMappingResponse(
                 mapping.getId(),
                 mapping.getTenantId(),
                 mapping.getGatewayModelName(),
+                mapping.getModelType(),
                 mapping.getChannelId(),
                 mapping.getUpstreamModelName(),
                 mapping.getWeight(),
