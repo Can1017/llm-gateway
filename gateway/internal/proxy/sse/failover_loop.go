@@ -11,6 +11,7 @@ import (
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 )
 
@@ -61,6 +62,7 @@ func (p *Proxy) failoverLoop(
 			stats.DurationMs = time.Since(startedAt).Milliseconds()
 			stats.applyAttemptStats(attemptStats)
 			stats.UpstreamStatusCode = attemptStats.UpstreamStatusCode
+			p.reconcileTPM(ctx, stats.TotalTokens)
 			if p.circuits != nil {
 				p.circuits.OnUpstreamSuccess(route.ChannelID)
 			}
@@ -107,6 +109,23 @@ func (p *Proxy) failoverLoop(
 	}
 
 	return nil, ErrFailoverExhausted
+}
+
+func (p *Proxy) reconcileTPM(ctx context.Context, actualTokens int) {
+	if p.rateLimit == nil {
+		return
+	}
+	reservation, ok := ratelimit.ReservationFromContext(ctx)
+	if !ok {
+		return
+	}
+	if err := p.rateLimit.ReconcileTPM(ctx, reservation.ApiKeyID, reservation.RandomSuffix, actualTokens); err != nil && p.logger != nil {
+		p.logger.Warn(ctx, observability.StageRateLimit, "tpm reconcile failed",
+			slog.Int64("api_key_id", reservation.ApiKeyID),
+			slog.Int("actual_tokens", actualTokens),
+			slog.String("error", err.Error()),
+		)
+	}
 }
 
 func (p *Proxy) syncOnce(

@@ -38,3 +38,15 @@ export const formatDateTime = (value: string | null | undefined): string => {
   if (!value) return '-'
   return value.replace('T', ' ').slice(0, 19)
 }
+
+export const formatModelList = (models: string[] | null | undefined): string => {
+  if (!models?.length) return '-'
+  return models.join(', ')
+}
+
+export const parseModelList = (text: string): string[] => {
+  return text
+    .split(/[\n,]/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}

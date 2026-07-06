@@ -345,11 +345,34 @@ allowed_models
 
 #### RateLimiter Filter
 
-- 使用 Redis Lua 实现多 Gateway 节点共享限流。
-- RPM 请求进入前扣 1。
-- TPM 使用预估 token 先占用。
-- 流结束后按真实 usage 做修正。
-- 超限不访问上游。
+限流采用 **两阶段提交（Two-Phase Commit）** 模式，确保 RPM 精确计数、TPM 最终一致：
+
+**Phase 1 — 预扣减（Pre-Deduct，请求进入上游前）：**
+
+- 使用 Redis Lua 原子脚本 `check_and_deduct.lua` 实现多 Gateway 节点共享限流。
+- **RPM**：滑动窗口内 ZCARD 计数，未超限则 ZADD `{nowMs}:{randomSuffix}` member。RPM 不需要事后修正（每次请求固定计 1）。
+- **TPM 预扣估算（`EstimateRequestTokens`）**：冻结额度 = **预估 Prompt Token + 预估 Output Token**，再写入 Redis 滑动窗口。
+  - **Prompt（输入）**：从 `messages[].content` 提取可见文本（支持 string 与 `[{type,text}]` 多段 content），按 UTF-8 字符数粗算 token：`ceil(runes / 3)`（混合中英文场景的轻量启发式，不做完整 tokenizer）。
+  - **Output（输出）**：读取请求体 `max_tokens`（兼容 `max_completion_tokens`）；未传时使用 Gateway 默认值 **1024**。
+  - **示例**：Prompt 估算 50 + 默认 Output 1024 → Phase 1 预扣 **1074** TPM。
+  - Lua 脚本遍历窗口内所有 member，正则提取 `:(\d+)$` 累加 token 值，预扣值 + 窗口累计 ≤ 限制才放行。预占成功后 ZADD `{nowMs}:{randomSuffix}:{estimatedTokens}` member。
+- RPM 和 TPM 的 member 都携带同一个 `randomSuffix`，作为两阶段之间的**关联键（correlation key）**。
+
+**Phase 2 — 对账结算（Reconcile，流结束后）：**
+
+- SSE Proxy（或 sync proxy）流结束后，从上游响应的 `usage` 中提取真实的 `total_tokens`。
+- 调用 Redis Lua 脚本 `reconcile_tpm.lua`，以 `randomSuffix` 定位 Phase 1 中记录的 TPM member：
+  ```
+  ZRANGE 遍历 → string.find(member, randomSuffix) → ZREM 旧 member
+  → ZADD {nowMs}:{randomSuffix}:{actualTokens}（替换预估值）
+  ```
+- **Member 不存在时的处理**：如果窗口已滚动（member 已被 `ZREMRANGEBYSCORE` 清理），reconcile 中 `string.find` 无法匹配，返回 0——说明预占记录已过期，无需修正。
+- **Failover 场景**：每次上游尝试成功时都替换 member 的 token 值为当次的真实值，最后一次成功的 `total_tokens` 覆盖之前的所有预估值。
+- **发生错误时的处理**：如果请求未进入上游（Auth/RateLimit/Balance 拦截），没有 ZADD 记录，不需要 reconcile。如果上游返回了错误但无 `usage` 数据，`total_tokens=0`，reconcile 将 member 值设为 0。
+
+**Reconcile 调用点**：在 `failoverLoop` 的 `attempt` 成功后、`circuit.OnUpstreamSuccess` 之前调用。非流式（sync）和流式（stream）复用同一调用点。
+
+- 超限不访问上游（返回 `429` + `Retry-After`）。
 
 #### Balance Precheck Filter
 
@@ -932,6 +955,399 @@ gateway/
 ```
 
 `day10-sse.go` 保留为实验样例和回归测试参考，不再继续无限堆功能。
+
+---
+
+## Phase 1.5：权限系统重构指南：从扁平 Key 模型到策略组抽象
+
+### 1. 旧权限模型的不足
+
+#### 1.1 架构层面的根本缺陷：策略与凭据的强耦合
+
+当前 `api_keys` 表承载了四种不同职责，违反了单一职责原则：
+
+```text
+api_keys 表当前承担的职责：
+├── 认证凭据（key_hash / key_prefix）                    ← 合理
+├── 授权主体（user_id / tenant_id / billing_scope）     ← 合理
+├── 限流配置容器（rpm_limit / tpm_limit / daily_tok_limit）← 不合理
+└── 模型权限容器（allowed_models）                       ← 不合理
+```
+
+在 IAM 领域，认证（你是谁）和授权（你能做什么、做多少）理应是两个正交维度。当前的扁平模型将它们硬编码在同一行数据中，导致以下问题逐一暴露。
+
+#### 1.2 具体运维痛点
+
+**痛点一：配置漂移（Configuration Drift）**
+
+管理员对「研发三部全体成员」设置日 token 上限为 200 万。在当前模型下，这需要通过以下方式之一实现：
+
+```sql
+-- 方案 A：逐 Key 更新
+UPDATE api_keys SET daily_tok_limit = 2000000 WHERE department_id = 3;
+
+-- 方案 B：通过 allowed_models 字段限制
+UPDATE api_keys SET allowed_models = '["qwen-*","deepseek-chat"]' WHERE department_id = 3;
+```
+
+问题不在于 SQL 本身，而在于：
+
+- 如果 Admin 更新中途崩溃，一部分 Key 用了新策略，一部分还在旧缓存——没有任何原子性保证。
+- 新增员工创建 Key 时，管理员必须手动记住研发三部的策略参数，逐字段填入。
+- 半年后，研发三部内部存在三个不同版本的策略（因为不同时间段加入的员工 Key 配置不同），没有人能说清楚当前生效的到底是什么。
+
+**痛点二：缺乏批量变更能力**
+
+场景：平台新增接入了一个上游模型（如 `claude-4-sonnet`），管理员希望「当前租户下所有 Key 自动获得该模型的访问权限」。
+
+在当前模型下，`allowed_models` 是内联 JSON 字段，无法用一条 SQL 完成条件式追加（需要读取 → 解析 JSON → 追加 → 写回）。这通常是管理员手动逐个 Key 编辑，或者在 Admin 后台代码中写一个批量更新脚本——后者本身就是「这个模型错了」的信号。
+
+**痛点三：限流统计维度错位**
+
+当前 RateLimiter 为每个 Key 创建独立的 Redis 桶：
+
+```text
+rate:apikey:{apiKeyId}:rpm  →  Key 567 的 RPM 桶
+rate:apikey:{apiKeyId}:tpm  →  Key 567 的 TPM 桶
+```
+
+这意味着一个部门 50 个 Key，就是 50 套独立的限流器。部门总 QPS 是 50 个独立值的和，但平台没有任何机制可以设置「部门总 RPM 不能超过 10000」——因为部门级别的限流桶根本不存在。
+
+**痛点四：策略-凭据生命周期不一致**
+
+一个 Key 被禁用（`status=DISABLED`）或吊销时，它携带的策略配置也随之「湮灭」。如果这个 Key 是某部门唯一一个配置了「允许访问 gpt-4-vision」的 Key，管理员在重建 Key 时会丢失这个策略历史——因为策略没有独立于 Key 的存在。
+
+### 2. 新权限模型的设计思路与整体框架
+
+#### 2.1 核心原则：策略与凭据解耦，展开在冷路径
+
+```text
+┌──────────────────────────────────────────────────────────────┐
+│                       设计原则                                │
+│                                                              │
+│  1. 策略是独立实体，有自己的 CRUD 生命周期                     │
+│  2. Key 通过外键引用策略组，而非内联策略字段                    │
+│  3. 策略组 → 内联字段的「展开」发生在 Admin 写 Redis 缓存时      │
+│  4. Gateway 热路径完全不感知策略组的存在                       │
+│  5. 策略组变更时，受影响 Key 通过 config version bump 懒刷新    │
+└──────────────────────────────────────────────────────────────┘
+```
+
+这意味着：
+
+- RateLimiter 依然看到 `ApiKeyContext.RateLimitPolicy` 内联字段（`rpm_limit`、`tpm_limit` 等），不感知策略组。
+- AuthFilter 依然从 `sync.Map` 拿 `ApiKeyContext`，结构完全不变。
+- 唯一的改动发生在 Admin → Redis 这条冷路径上。
+
+#### 2.2 数据模型变更
+
+**新增策略模板表**
+
+```sql
+-- 限流策略模板
+CREATE TABLE rate_limit_policies (
+  id               BIGINT PRIMARY KEY AUTO_INCREMENT,
+  tenant_id        BIGINT NOT NULL,
+  name             VARCHAR(128) NOT NULL COMMENT '策略名称，如「研发部默认」「生产Bot高吞吐」',
+  rpm_limit        INT          COMMENT 'NULL = 不限',
+  tpm_limit        INT          COMMENT 'NULL = 不限',
+  daily_req_limit  INT          COMMENT 'NULL = 不限',
+  daily_tok_limit  INT          COMMENT 'NULL = 不限',
+  concurrent_limit INT DEFAULT 0 COMMENT '0 = 不限',
+  is_enabled       TINYINT(1) DEFAULT 1,
+  created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at       DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_tenant_name (tenant_id, name)
+) COMMENT '限流策略模板，可被多个 API Key 引用';
+
+-- 模型访问策略模板
+CREATE TABLE model_access_policies (
+  id               BIGINT PRIMARY KEY AUTO_INCREMENT,
+  tenant_id        BIGINT NOT NULL,
+  name             VARCHAR(128) NOT NULL COMMENT '策略名称',
+  allowed_models   JSON NOT NULL COMMENT '["gpt-4","deepseek-*"]，["*"]表示全部模型',
+  denied_models    JSON          COMMENT '["gpt-4-vision-preview"]，deny 优先级高于 allow',
+  is_enabled       TINYINT(1) DEFAULT 1,
+  created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at       DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_tenant_name (tenant_id, name)
+) COMMENT '模型访问策略模板，可被多个 API Key 引用';
+```
+
+**`api_keys` 表变更**
+
+```sql
+ALTER TABLE api_keys
+  ADD COLUMN rate_limit_policy_id   BIGINT NULL
+    COMMENT 'FK → rate_limit_policies.id，NULL 时回退到 Key 自身的内联限流字段',
+  ADD COLUMN model_access_policy_id BIGINT NULL
+    COMMENT 'FK → model_access_policies.id，NULL 时回退到 Key 自身的 allowed_models 字段';
+
+-- 需要保留旧的内联字段作为回退选项（向后兼容）
+-- 已有的 rpm_limit / tpm_limit / daily_tok_limit / allowed_models 列不删除
+```
+
+**关键约束：**
+
+- `rate_limit_policy_id` 和 `model_access_policy_id` 均为 NULLABLE。
+- 为 NULL 时，Gateway 使用 Key 自身的内联字段（完全向后兼容已创建的 Key）。
+- 非 NULL 时，Admin 在构建 Redis 缓存时将策略组字段「展开」到 `ApiKeyContext` 的对应内联字段中。
+- 如果策略组本身被禁用（`is_enabled=0`），Admin 展开时回退到 Key 的内联字段，避免因管理员误禁用策略组导致大面积拒绝服务。
+
+#### 2.3 策略展开机制（Admin 侧）
+
+这是整个重构的核心逻辑，位于 Java Admin 的 `ApiKeyAuthCacheService` 中：
+
+```java
+// 构建 ApiKeyContext JSON 时的策略展开逻辑
+public ApiKeyContext buildApiKeyContext(ApiKeyEntity key) {
+    // 1. 解析限流策略
+    RateLimitPolicy rateLimit = resolveRateLimit(key);
+
+    // 2. 解析模型访问策略
+    List<String> allowedModels = resolveAllowedModels(key);
+
+    // 3. 组装 ApiKeyContext（Gateway 看到的就是这个结构）
+    return ApiKeyContext.builder()
+        .apiKeyId(key.getId())
+        .tenantId(key.getTenantId())
+        .userId(key.getUserId())
+        .billingScope(key.getBillingScope())
+        .rateLimitPolicy(rateLimit)   // ← 已展开为内联字段
+        .allowedModels(allowedModels) // ← 已展开为内联字段
+        .build();
+}
+
+private RateLimitPolicy resolveRateLimit(ApiKeyEntity key) {
+    if (key.getRateLimitPolicyId() != null) {
+        RateLimitPolicyEntity template = rateLimitPolicyRepo
+            .findByIdAndIsEnabledTrue(key.getRateLimitPolicyId());
+        if (template != null) {
+            // 策略组有效 → 用策略组的值
+            return RateLimitPolicy.from(template);
+        }
+        // 策略组被禁用 → 回退
+        log.warn("Rate limit policy {} disabled, fallback to inline",
+            key.getRateLimitPolicyId());
+    }
+    // NULL 或策略组失效 → 使用 Key 自身的内联字段
+    return RateLimitPolicy.from(key);
+}
+```
+
+**展开时机：**
+
+- Key 创建/更新时：Admin 写入 MySQL 后，立即展开并 `SET Redis`。
+- 策略组变更时：Admin 更新策略组 → 查询所有引用该策略组的 `api_key_id` → 逐条重新展开 → `SET Redis` → bump `config:version`。
+
+#### 2.4 策略组变更的缓存失效流程
+
+Admin 操作：修改「研发部默认」策略的日 token 上限
+
+```text
+1. BEGIN TX
+2. UPDATE rate_limit_policies
+     SET daily_tok_limit = 10000000
+     WHERE tenant_id = 1 AND name = '研发部默认'
+3. SELECT api_key_id FROM api_keys
+     WHERE rate_limit_policy_id = (
+       SELECT id FROM rate_limit_policies
+       WHERE tenant_id = 1 AND name = '研发部默认'
+     )
+4. COMMIT
+
+5. FOR EACH api_key_id:
+     buildApiKeyContext(key) → 展开新策略值
+     redis.set("auth:apikey:{hash}", newJson)
+
+6. redis.incr("config:version")
+7. redis.publish("config:bump", "version=" + newVersion)
+```
+
+#### 2.5 权限解析优先级（策略继承链）
+
+**限流参数生效优先级（越往下越高）：**
+
+```text
+rate_limit_policies 模板（如果 Key 引用了策略组）
+└── api_keys 内联字段覆盖（如果策略组中某字段为 NULL，取 Key 的内联值）
+```
+
+**模型访问权限生效优先级：**
+
+```text
+model_access_policies.allowed_models（策略组允许列表）
+├── model_access_policies.denied_models（策略组拒绝列表，优先于允许）
+└── api_keys.allowed_models（如果策略组为 NULL，回退到此）
+```
+
+如果需要在未来引入部门级策略（Department → Application → Key 三层继承），`policy_assignments` 表已在之前讨论中预留了设计，但 Phase 1 的策略组改造不需要到这个粒度。
+
+#### 2.6 向后兼容性保证
+
+**旧 Key**（`rate_limit_policy_id = NULL`，`model_access_policy_id = NULL`）：
+
+- Admin 展开时走回退逻辑，使用 `api_keys` 自身的 `rpm_limit` / `allowed_models`
+- Gateway 看到的 `ApiKeyContext` JSON 结构与改造前完全一致
+- 零行为变化
+
+**新 Key**（引用了策略组）：
+
+- Admin 展开后，`ApiKeyContext` JSON 中 `rpm_limit` 来自策略组
+- Gateway 的 RateLimiter 和 AuthFilter 感知不到字段来源变化
+- 热路径代码一行不变
+
+### 3. 新权限模型下的典型使用场景
+
+#### 场景一：为一整个部门创建统一的限流和模型策略
+
+**操作：**
+
+Admin 创建策略组：
+
+```http
+POST /admin/rate-limit-policies
+```
+
+```json
+{
+  "tenantId": 1,
+  "name": "研发三部默认限流",
+  "rpmLimit": 100,
+  "tpmLimit": 500000,
+  "dailyTokLimit": 10000000
+}
+```
+
+```http
+POST /admin/model-access-policies
+```
+
+```json
+{
+  "tenantId": 1,
+  "name": "研发三部模型池",
+  "allowedModels": ["qwen-*", "deepseek-chat", "deepseek-reasoner"],
+  "deniedModels": ["gpt-4-vision-preview"]
+}
+```
+
+创建 Key 时引用策略组：
+
+```http
+POST /admin/api-keys
+```
+
+```json
+{
+  "tenantId": 1,
+  "userId": 42,
+  "rateLimitPolicyId": 15,
+  "modelAccessPolicyId": 8
+}
+```
+
+**效果：** 该 Key 自动获得 100 RPM / 500K TPM 的限流配置，且只能访问 `qwen-*`、`deepseek-chat`、`deepseek-reasoner`。如果新员工加入研发三部，创建 Key 时只需引用同样的两个策略组 ID，无需手动记住参数。
+
+#### 场景二：批量调整部门全员的限额
+
+**操作：**
+
+```http
+PUT /admin/rate-limit-policies/15
+```
+
+```json
+{
+  "rpmLimit": 200,
+  "tpmLimit": 1000000,
+  "dailyTokLimit": 20000000
+}
+```
+
+**效果：** 研发三部所有引用该策略组的 Key（假设 50 个）在 `config:version` bump 后，通过 Redis Pub/Sub 机制自动拉取到新限额。不需要逐 Key 更新，不需要重启 Gateway，不需要担心部分 Key 被遗漏。
+
+#### 场景三：为高吞吐的生产 Bot 创建独立策略
+
+**操作：** 创建一个与默认策略不同的高吞吐策略，只分配给特定的机器 Key：
+
+```http
+POST /admin/rate-limit-policies
+```
+
+```json
+{
+  "tenantId": 1,
+  "name": "智能客服Bot高吞吐",
+  "rpmLimit": 500,
+  "tpmLimit": 2000000,
+  "concurrentLimit": 20
+}
+```
+
+创建生产 Bot 的 Key：
+
+```http
+POST /admin/api-keys
+```
+
+```json
+{
+  "tenantId": 1,
+  "userId": 0,
+  "rateLimitPolicyId": 16,
+  "modelAccessPolicyId": 8,
+  "billingScope": "APPLICATION"
+}
+```
+
+**效果：** 限流策略和模型访问策略可以独立组合——同一个模型池可以被低吞吐的人 Key 和高吞吐的机器 Key 共同引用，但使用不同的限流参数。
+
+#### 场景四：Key 级覆盖策略组中的特定字段
+
+**操作：** 研发三部某资深工程师需要比默认更高的 RPM：
+
+```http
+POST /admin/api-keys
+```
+
+```json
+{
+  "tenantId": 1,
+  "userId": 99,
+  "rateLimitPolicyId": 15,
+  "rpmLimit": 300,
+  "modelAccessPolicyId": 8
+}
+```
+
+**展开逻辑：**
+
+- 策略组 RPM = 100 → Key 内联 RPM = 300 → 最终生效 RPM = 300
+- 策略组 TPM = 500K → Key 内联 TPM = NULL → 最终生效 TPM = 500K
+
+**设计原则：** Key 级内联字段优先级高于策略组模板。这允许管理员在保持批量管理能力的同时，对个别 Key 微调。
+
+#### 场景五：为租户全局开放新模型
+
+**操作：** 平台新接入了 `claude-4-sonnet`，希望研发三部全员可用：
+
+```http
+PUT /admin/model-access-policies/8
+```
+
+```json
+{
+  "allowedModels": [
+    "qwen-*",
+    "deepseek-chat",
+    "deepseek-reasoner",
+    "claude-4-sonnet"
+  ]
+}
+```
+
+**效果：** 所有引用「研发三部模型池」策略组的 Key 在配置热更新后自动获得新模型访问权限，无需逐 Key 修改 `allowed_models`。
 
 ---
 

@@ -4,6 +4,7 @@ import {
   NCard,
   NDescriptions,
   NDescriptionsItem,
+  NDivider,
   NForm,
   NFormItem,
   NInput,
@@ -16,14 +17,21 @@ import {
 import { onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { createApiKey } from '@/api/apiKeys'
+import { listModelAccessPolicies } from '@/api/modelAccessPolicies'
+import { listRateLimitPolicies } from '@/api/rateLimitPolicies'
 import { getTenant, getTenantBalance, topUpTenantBalance } from '@/api/tenants'
 import JsonPanel from '@/components/JsonPanel.vue'
 import KeyRevealDialog from '@/components/KeyRevealDialog.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { useDebugPanel } from '@/composables/useDebugPanel'
-import type { BalanceResponse, TenantResponse } from '@/types/entities'
-import { billingScopeOptions, formatDateTime } from '@/utils/constants'
+import type {
+  BalanceResponse,
+  ModelAccessPolicyResponse,
+  RateLimitPolicyResponse,
+  TenantResponse,
+} from '@/types/entities'
+import { ENTITY_STATUS, billingScopeOptions, formatDateTime } from '@/utils/constants'
 
 const route = useRoute()
 const router = useRouter()
@@ -34,6 +42,8 @@ const tenantId = Number(route.params.id)
 const tenant = ref<TenantResponse | null>(null)
 const balance = ref<BalanceResponse | null>(null)
 const loading = ref(false)
+const rateLimitPolicies = ref<RateLimitPolicyResponse[]>([])
+const modelAccessPolicies = ref<ModelAccessPolicyResponse[]>([])
 
 const topUpAmount = ref<number | null>(1000)
 const keyLookupId = ref('')
@@ -44,13 +54,42 @@ const keyForm = reactive({
   name: '',
   billingScope: 'TENANT' as 'TENANT' | 'USER',
   userId: null as number | null,
+  rateLimitPolicyId: null as number | null,
+  modelAccessPolicyId: null as number | null,
+  allowedModels: '',
+  rpmLimit: null as number | null,
+  tpmLimit: null as number | null,
+  dailyReqLimit: null as number | null,
+  dailyTokenLimit: null as number | null,
+  concurrentLimit: null as number | null,
 })
+
+const rateLimitPolicyOptions = ref<{ label: string; value: number }[]>([])
+const modelAccessPolicyOptions = ref<{ label: string; value: number }[]>([])
+
+async function loadPolicies() {
+  const [rateLimits, modelAccess] = await Promise.all([
+    listRateLimitPolicies({ tenantId, isEnabled: ENTITY_STATUS.ENABLED, pageNo: 1, pageSize: 100 }),
+    listModelAccessPolicies({ tenantId, isEnabled: ENTITY_STATUS.ENABLED, pageNo: 1, pageSize: 100 }),
+  ])
+  rateLimitPolicies.value = rateLimits.records
+  modelAccessPolicies.value = modelAccess.records
+  rateLimitPolicyOptions.value = rateLimits.records.map((item) => ({
+    label: `#${item.id} ${item.name}`,
+    value: item.id,
+  }))
+  modelAccessPolicyOptions.value = modelAccess.records.map((item) => ({
+    label: `#${item.id} ${item.name}`,
+    value: item.id,
+  }))
+}
 
 async function loadAll() {
   loading.value = true
   try {
     tenant.value = await getTenant(tenantId)
     balance.value = await getTenantBalance(tenantId)
+    await loadPolicies()
     setDebugData({ tenant: tenant.value, balance: balance.value })
   } catch (e) {
     message.error(e instanceof Error ? e.message : '加载失败')
@@ -83,6 +122,14 @@ async function handleCreateKey() {
       name: keyForm.name,
       billingScope: keyForm.billingScope,
       userId: keyForm.userId ?? undefined,
+      rateLimitPolicyId: keyForm.rateLimitPolicyId ?? undefined,
+      modelAccessPolicyId: keyForm.modelAccessPolicyId ?? undefined,
+      allowedModels: keyForm.allowedModels.trim() || undefined,
+      rpmLimit: keyForm.rpmLimit ?? undefined,
+      tpmLimit: keyForm.tpmLimit ?? undefined,
+      dailyReqLimit: keyForm.dailyReqLimit ?? undefined,
+      dailyTokenLimit: keyForm.dailyTokenLimit ?? undefined,
+      concurrentLimit: keyForm.concurrentLimit ?? undefined,
     })
     setDebugData(result)
     plaintextKey.value = result.plaintextKey
@@ -137,28 +184,72 @@ onMounted(loadAll)
       </n-card>
 
       <n-card title="创建 Gateway API Key">
-        <n-form inline :model="keyForm">
-          <n-form-item label="名称">
+        <n-form :model="keyForm" label-placement="left" label-width="130">
+          <n-form-item label="名称" required>
             <n-input v-model:value="keyForm.name" placeholder="key 名称" />
           </n-form-item>
           <n-form-item label="计费范围">
-            <n-select v-model:value="keyForm.billingScope" :options="billingScopeOptions" style="width: 120px" />
+            <n-select v-model:value="keyForm.billingScope" :options="billingScopeOptions" style="width: 160px" />
           </n-form-item>
           <n-form-item v-if="keyForm.billingScope === 'USER'" label="用户 ID">
-            <n-input-number v-model:value="keyForm.userId" :min="1" />
+            <n-input-number v-model:value="keyForm.userId" :min="1" style="width: 200px" />
           </n-form-item>
+          <n-form-item label="限流策略组">
+            <n-select
+              v-model:value="keyForm.rateLimitPolicyId"
+              :options="rateLimitPolicyOptions"
+              clearable
+              placeholder="可选，绑定后继承策略组限额"
+              style="width: 360px"
+            />
+          </n-form-item>
+          <n-form-item label="模型访问策略">
+            <n-select
+              v-model:value="keyForm.modelAccessPolicyId"
+              :options="modelAccessPolicyOptions"
+              clearable
+              placeholder="可选，绑定后继承策略组模型池"
+              style="width: 360px"
+            />
+          </n-form-item>
+          <n-divider title-placement="left">Key 级覆盖（可选，优先级高于策略组）</n-divider>
+          <n-form-item label="内联允许模型">
+            <n-input
+              v-model:value="keyForm.allowedModels"
+              placeholder="未绑定模型策略时可填；绑定后作额外覆盖"
+            />
+          </n-form-item>
+          <n-space>
+            <n-form-item label="RPM 覆盖">
+              <n-input-number v-model:value="keyForm.rpmLimit" :min="1" clearable />
+            </n-form-item>
+            <n-form-item label="TPM 覆盖">
+              <n-input-number v-model:value="keyForm.tpmLimit" :min="1" clearable />
+            </n-form-item>
+            <n-form-item label="日请求覆盖">
+              <n-input-number v-model:value="keyForm.dailyReqLimit" clearable />
+            </n-form-item>
+            <n-form-item label="日 Token 覆盖">
+              <n-input-number v-model:value="keyForm.dailyTokenLimit" clearable />
+            </n-form-item>
+            <n-form-item label="并发覆盖">
+              <n-input-number v-model:value="keyForm.concurrentLimit" :min="0" clearable />
+            </n-form-item>
+          </n-space>
           <n-form-item>
             <n-button type="primary" @click="handleCreateKey">创建 Key</n-button>
           </n-form-item>
         </n-form>
+        <p class="hint">
+          未配置策略组时使用内联限流默认值；绑定策略组后，留空的覆盖字段将继承策略组模板。
+        </p>
       </n-card>
 
       <n-card title="按 ID 查询 API Key">
         <n-space>
           <n-input v-model:value="keyLookupId" placeholder="Key ID" style="width: 160px" />
-          <n-button @click="goToKey">查看详情 / 限流</n-button>
+          <n-button @click="goToKey">查看详情 / 策略绑定</n-button>
         </n-space>
-        <p class="hint">后端暂无按租户列出 Key 的接口，创建后请记录 ID 或通过此处查询。</p>
       </n-card>
     </n-space>
 

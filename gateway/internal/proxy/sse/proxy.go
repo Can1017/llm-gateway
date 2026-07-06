@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 )
 
@@ -25,10 +26,11 @@ var (
 )
 
 type Proxy struct {
-	client   *http.Client
-	router   *router.Router
-	circuits circuitObserver
-	logger   requestLogger
+	client    *http.Client
+	router    *router.Router
+	circuits  circuitObserver
+	rateLimit *ratelimit.Limiter
+	logger    requestLogger
 }
 
 func NewProxy(opts Options) *Proxy {
@@ -37,10 +39,11 @@ func NewProxy(opts Options) *Proxy {
 		lg = observability.NopLogger()
 	}
 	return &Proxy{
-		client:   newUpstreamClient(),
-		router:   opts.Router,
-		circuits: opts.Circuits,
-		logger:   lg,
+		client:    newUpstreamClient(),
+		router:    opts.Router,
+		circuits:  opts.Circuits,
+		rateLimit: opts.RateLimit,
+		logger:    lg,
 	}
 }
 

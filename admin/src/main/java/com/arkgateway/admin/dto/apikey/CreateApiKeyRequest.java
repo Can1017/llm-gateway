@@ -7,6 +7,14 @@ public record CreateApiKeyRequest(
         @NotBlank String name,
         Long userId,
         Long departmentId,
-        BillingScope billingScope
+        BillingScope billingScope,
+        Long rateLimitPolicyId,
+        Long modelAccessPolicyId,
+        String allowedModels,
+        Integer rpmLimit,
+        Integer tpmLimit,
+        Integer dailyReqLimit,
+        Integer dailyTokenLimit,
+        Integer concurrentLimit
 ) {
 }

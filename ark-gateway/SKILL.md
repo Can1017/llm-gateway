@@ -110,9 +110,13 @@ Proxy architecture: **shared `failoverLoop` + two attempt functions** (`streamOn
 ## Rate Limit & Quota
 
 - Dimensions: RPM, TPM, daily request, daily token; all scoped to **api_key_id**.
+- Two-phase TPM:
+  1. **Pre-deduct** (before upstream): estimate tokens via `messagesJSONLen / 4`, ZADD to window with `{nowMs}:{randomSuffix}:{estimatedTokens}` member.
+  2. **Reconcile** (after stream): locate the member by `randomSuffix`, ZREM old → ZADD new with `{nowMs}:{randomSuffix}:{actualTokens}` from upstream `usage`.
+  - The `randomSuffix` ties the two phases together; if the member already expired from the sliding window, reconcile is a no-op.
 - Use **Redis Lua** for atomic check-and-deduct across Gateway replicas.
 - Reject before upstream call: `429` + `Retry-After` for rate limit; `402` (or agreed code) for balance.
-- TPM: pre-hold estimated input tokens; reconcile after stream `usage`.
+- RPM is always exact (counts requests, not tokens) — no reconcile needed.
 
 Redis key prefix (do not invent new patterns without updating docs):
 

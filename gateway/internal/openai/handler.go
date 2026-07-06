@@ -51,9 +51,11 @@ func NewHandler(
 }
 
 type chatCompletionRequest struct {
-	Model    string            `json:"model"`
-	Messages []json.RawMessage `json:"messages"`
-	Stream   bool              `json:"stream"`
+	Model               string            `json:"model"`
+	Messages            []json.RawMessage `json:"messages"`
+	Stream              bool              `json:"stream"`
+	MaxTokens           *int              `json:"max_tokens"`
+	MaxCompletionTokens *int              `json:"max_completion_tokens"`
 }
 
 func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -122,12 +124,8 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	hasRoute := false
 
 	if h.rateLimit != nil {
-		messagesJSONLen := 0
-		for _, message := range request.Messages {
-			messagesJSONLen += len(message)
-		}
-		estimatedTokens := ratelimit.EstimateRequestTokens(messagesJSONLen)
-		_, err = h.rateLimit.CheckAndDeduct(ctx, apiKeyContext, estimatedTokens)
+		estimatedTokens := ratelimit.EstimateRequestTokens(request.Messages, request.reservedOutputTokens())
+		rateResult, err := h.rateLimit.CheckAndDeduct(ctx, apiKeyContext, estimatedTokens)
 		if err != nil {
 			if errors.Is(err, ratelimit.ErrRateLimitExceeded) {
 				h.logger.Warn(ctx, observability.StageRateLimit, "rate limit exceeded",
@@ -144,6 +142,10 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Rate limit service is temporarily unavailable")
 			return
 		}
+		ctx = ratelimit.WithReservation(ctx, ratelimit.Reservation{
+			ApiKeyID:     apiKeyContext.ApiKeyId,
+			RandomSuffix: rateResult.RandomSuffix,
+		})
 		h.logger.Info(ctx, observability.StageRateLimit, "rate limit passed",
 			slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
 			slog.Int("estimated_tokens", estimatedTokens),
@@ -248,9 +250,11 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if errors.Is(err, sse.ErrStreamingUnsupported) {
+				h.reconcileTPM(ctx, 0)
 				writeOpenAIError(w, http.StatusInternalServerError, "server_error", err.Error())
 				return
 			}
+			h.reconcileTPM(ctx, 0)
 			h.logger.Error(ctx, observability.StageProxy, "sse proxy failed",
 				slog.String("model", request.Model),
 				slog.String("error", err.Error()),
@@ -268,6 +272,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 			h.logger.Info(ctx, observability.StageProxy, "client disconnected during sync request")
 			return
 		}
+		h.reconcileTPM(ctx, 0)
 		h.logger.Error(ctx, observability.StageProxy, "sync proxy failed",
 			slog.String("model", request.Model),
 			slog.String("error", err.Error()),
@@ -276,6 +281,30 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.logBillingEvent(ctx, apiKeyContext, request.Model, stats)
+}
+
+func (request chatCompletionRequest) reservedOutputTokens() *int {
+	if request.MaxCompletionTokens != nil && *request.MaxCompletionTokens > 0 {
+		return request.MaxCompletionTokens
+	}
+	return request.MaxTokens
+}
+
+func (h *Handler) reconcileTPM(ctx context.Context, actualTokens int) {
+	if h.rateLimit == nil {
+		return
+	}
+	reservation, ok := ratelimit.ReservationFromContext(ctx)
+	if !ok {
+		return
+	}
+	if err := h.rateLimit.ReconcileTPM(ctx, reservation.ApiKeyID, reservation.RandomSuffix, actualTokens); err != nil {
+		h.logger.Warn(ctx, observability.StageRateLimit, "tpm reconcile failed",
+			slog.Int64("api_key_id", reservation.ApiKeyID),
+			slog.Int("actual_tokens", actualTokens),
+			slog.String("error", err.Error()),
+		)
+	}
 }
 
 func (h *Handler) logBillingEvent(ctx context.Context, apiKey auth.ApiKeyContext, model string, stats *sse.Stats) {

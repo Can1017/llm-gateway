@@ -52,9 +52,10 @@ func main() {
 		}
 	}()
 	sseProxy := sse.NewProxy(sse.Options{
-		Router:   channelRouter,
-		Circuits: circuitRegistry,
-		Logger:   gatewayLogger,
+		Router:    channelRouter,
+		Circuits:  circuitRegistry,
+		Logger:    gatewayLogger,
+		RateLimit: rateLimiter,
 	})
 	mux.HandleFunc("POST /v1/chat/completions", openai.NewHandler(gatewayLogger, redisStore, rateLimiter, balancePrecheck, channelRouter, sseProxy).ChatCompletions)
 

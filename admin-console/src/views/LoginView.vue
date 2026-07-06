@@ -24,12 +24,13 @@ const form = reactive({
 })
 
 async function handleLogin() {
+  if (loading.value) return
   loading.value = true
   try {
     const result = await auth.login(form)
     message.success(`欢迎，${result.username}`)
     const redirect = (route.query.redirect as string) || (result.role === 'SUPER_ADMIN' ? '/tenants' : '/users')
-    router.push(redirect)
+    await router.push(redirect)
   } catch (e) {
     message.error(e instanceof Error ? e.message : '登录失败')
   } finally {
@@ -50,11 +51,10 @@ async function handleLogin() {
             v-model:value="form.password"
             type="password"
             show-password-on="click"
-            @keyup.enter="handleLogin"
           />
         </n-form-item>
         <n-space justify="end">
-          <n-button type="primary" :loading="loading" attr-type="submit" @click="handleLogin">
+          <n-button type="primary" :loading="loading" attr-type="submit">
             登录
           </n-button>
         </n-space>

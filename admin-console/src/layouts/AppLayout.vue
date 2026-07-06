@@ -38,6 +38,8 @@ const menuOptions = computed<MenuOption[]>(() => {
     items.push(
       { label: '内部用户', key: '/users' },
       { label: '部门', key: '/departments' },
+      { label: '限流策略', key: '/rate-limit-policies' },
+      { label: '模型访问策略', key: '/model-access-policies' },
     )
   }
 

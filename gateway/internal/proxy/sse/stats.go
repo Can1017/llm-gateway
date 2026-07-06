@@ -6,6 +6,7 @@ import (
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
 )
 
@@ -32,9 +33,10 @@ type Input struct {
 }
 
 type Options struct {
-	Router   *router.Router
-	Circuits circuitObserver
-	Logger   *observability.Logger
+	Router    *router.Router
+	Circuits  circuitObserver
+	Logger    *observability.Logger
+	RateLimit *ratelimit.Limiter
 }
 
 type circuitObserver interface {

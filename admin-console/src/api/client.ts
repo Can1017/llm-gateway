@@ -53,7 +53,8 @@ client.interceptors.response.use(
     return response
   },
   (error: AxiosError<ApiResponse<unknown>>) => {
-    if (error.response?.status === 401) {
+    const requestUrl = error.config?.url ?? ''
+    if (error.response?.status === 401 && !requestUrl.includes('/admin/auth/login')) {
       onUnauthorized?.()
     }
     const message =

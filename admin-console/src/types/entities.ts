@@ -59,6 +59,9 @@ export interface ApiKeyResponse {
   billingScope: BillingScope
   name: string
   keyPrefix: string
+  allowedModels: string | null
+  rateLimitPolicyId: number | null
+  modelAccessPolicyId: number | null
   status: number
   expiresAt: string | null
   createdAt: string
@@ -69,6 +72,14 @@ export interface CreateApiKeyRequest {
   userId?: number
   departmentId?: number
   billingScope?: BillingScope
+  rateLimitPolicyId?: number
+  modelAccessPolicyId?: number
+  allowedModels?: string
+  rpmLimit?: number
+  tpmLimit?: number
+  dailyReqLimit?: number
+  dailyTokenLimit?: number
+  concurrentLimit?: number
 }
 
 export interface CreateApiKeyResult {
@@ -78,11 +89,11 @@ export interface CreateApiKeyResult {
 
 export interface ApiKeyRateLimitResponse {
   apiKeyId: number
-  rpmLimit: number
-  tpmLimit: number
-  dailyReqLimit: number
-  dailyTokenLimit: number
-  concurrentLimit: number
+  rpmLimit: number | null
+  tpmLimit: number | null
+  dailyReqLimit: number | null
+  dailyTokenLimit: number | null
+  concurrentLimit: number | null
   status: number
   updatedAt: string
 }
@@ -302,4 +313,65 @@ export interface UpdateAdminUserRequest {
   role?: AdminRole
   tenantId?: number
   status?: EntityStatusName
+}
+
+export interface RateLimitPolicyResponse {
+  id: number
+  tenantId: number
+  name: string
+  rpmLimit: number | null
+  tpmLimit: number | null
+  dailyReqLimit: number | null
+  dailyTokLimit: number | null
+  concurrentLimit: number | null
+  isEnabled: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CreateRateLimitPolicyRequest {
+  tenantId: number
+  name: string
+  rpmLimit?: number
+  tpmLimit?: number
+  dailyReqLimit?: number
+  dailyTokLimit?: number
+  concurrentLimit?: number
+  isEnabled?: number
+}
+
+export interface UpdateRateLimitPolicyRequest {
+  name?: string
+  rpmLimit?: number
+  tpmLimit?: number
+  dailyReqLimit?: number
+  dailyTokLimit?: number
+  concurrentLimit?: number
+  isEnabled?: number
+}
+
+export interface ModelAccessPolicyResponse {
+  id: number
+  tenantId: number
+  name: string
+  allowedModels: string[]
+  deniedModels: string[]
+  isEnabled: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CreateModelAccessPolicyRequest {
+  tenantId: number
+  name: string
+  allowedModels: string[]
+  deniedModels?: string[]
+  isEnabled?: number
+}
+
+export interface UpdateModelAccessPolicyRequest {
+  name?: string
+  allowedModels?: string[]
+  deniedModels?: string[]
+  isEnabled?: number
 }
