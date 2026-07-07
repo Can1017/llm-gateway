@@ -19,9 +19,14 @@ public class ModelPrice {
     private Long id;
     private String modelName;
     private Long channelId;
+
+    @TableField("prompt_price_per_1m")
     private Long promptPricePer1m;
+    @TableField("prompt_price_cache_hit_per_1m")
     private Long promptPriceCacheHitPer1m;
+    @TableField("prompt_price_cache_write_per_1m")
     private Long promptPriceCacheWritePer1m;
+    @TableField("completion_price_per_1m")
     private Long completionPricePer1m;
     private String currency;
     private Integer status;

@@ -1,0 +1,29 @@
+package com.arkgateway.billing.pricing;
+
+import com.arkgateway.billing.domain.ModelPriceSnapshot;
+import com.arkgateway.billing.domain.WindowAccumulator;
+import org.springframework.stereotype.Component;
+
+@Component
+public class CostCalculator {
+
+    public long computeCost(String modelName, long channelId, ModelPriceSnapshot price, WindowAccumulator.AccumulatorSnapshot snapshot) {
+        if (price == null || !price.enabled()) {
+            throw new IllegalStateException("model price unavailable for model=" + modelName + " channelId=" + channelId);
+        }
+
+        long cost = 0;
+        cost += scaledCost(snapshot.promptCacheHitTokens(), price.promptPriceCacheHitPer1m());
+        cost += scaledCost(snapshot.promptCacheMissTokens(), price.promptPricePer1m());
+        cost += scaledCost(snapshot.promptCacheWriteTokens(), price.promptPriceCacheWritePer1m());
+        cost += scaledCost(snapshot.completionTokens(), price.completionPricePer1m());
+        return cost;
+    }
+
+    private long scaledCost(long tokens, Long pricePer1m) {
+        if (tokens <= 0 || pricePer1m == null || pricePer1m <= 0) {
+            return 0;
+        }
+        return tokens * pricePer1m / 1_000_000L;
+    }
+}

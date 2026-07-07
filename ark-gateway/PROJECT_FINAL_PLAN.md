@@ -477,74 +477,269 @@ Control Admin 是 MySQL 的主要写入方，并通过 Redis Pub/Sub 通知 Gate
 
 ### 4.5 Java Billing Engine
 
-消费 Kafka 中的 `BillingEvent`。
+消费 Kafka 中的 `BillingEvent`。Gateway 每处理一次 API 调用即异步投递一条 Kafka 消息，Billing Engine **不应对每个 Event 执行单独的 MySQL/Redis 操作**，而应在内存中做聚合后再批量写入。
 
 **第一阶段：JDK 内置内存聚合（不引入 Disruptor）**
 
 ```text
-Kafka Consumer Threads (多分区并行)
-  |
-  v
-ConcurrentHashMap<AggregateKey, WindowAccumulator>
-  |
-  | 双缓冲 Swap（时间 / 容量双重触发）
-  v
-Batch Flush → Redis Lua 批量原子扣减 → MySQL 批量写入账单流水
+┌──────────────┐     Kafka Topic          ┌─────────────────────────────────┐
+│  Go Gateway  │ ──► ark.billing.events ──► │  Java Billing Engine            │
+│  (异步投递)   │     每条请求一条消息         │                                  │
+└──────────────┘                           │  ┌───────────────────────────┐  │
+                                           │  │ Consumer Threads (多分区)   │  │
+                                           │  └───────────┬───────────────┘  │
+                                           │              │                  │
+                                           │              ▼                  │
+                                           │  ┌───────────────────────────┐  │
+                                           │  │ ConcurrentHashMap          │  │
+                                           │  │ <AggregateKey, Acc>        │  │
+                                           │  └───────────┬───────────────┘  │
+                                           │              │                  │
+                                           │              ▼                  │
+                                           │  ┌───────────────────────────┐  │
+                                           │  │ 双缓冲 Swap                │  │
+                                           │  │ active → snapshot          │  │
+                                           │  └───────────┬───────────────┘  │
+                                           │              │                  │
+                                           │              ▼                  │
+                                           │  ┌───────────────────────────┐  │
+                                           │  │ Batch Flush (异步)          │  │
+                                           │  │  1. 查 model_price 缓存    │  │
+                                           │  │  2. 计算四档 costUnits     │  │
+                                           │  │  3. Redis Lua 批量扣减     │  │
+                                           │  │  4. MySQL 批量 INSERT     │  │
+                                           │  │  5. Kafka commit offset    │  │
+                                           │  └───────────────────────────┘  │
+                                           └─────────────────────────────────┘
 ```
 
-**聚合键与累加器设计：**
+#### 4.5.1 聚合键与累加器
+
+**聚合键（AggregateKey）—— 决定批处理的合并粒度：**
 
 ```java
-// 聚合键：决定了批处理的合并粒度
-record AggregateKey(long tenantId, long apiKeyId, String model,
-                    long channelId, String dateHour) {}
+public record AggregateKey(
+    long tenantId,
+    long apiKeyId,
+    String modelName,       // gateway 模型名（可能是能力标签如 "text-budget" 或具名模型如 "gpt-4"）
+    long channelId,         // 实际处理请求的上游渠道，用于渠道级定价
+    String dateHour         // UTC 小时桶，如 "2026-07-06T14"
+) {}
+```
 
-// 窗口累加器：只存聚合值，不存原始事件
-class WindowAccumulator {
-    AtomicLong promptTokens = new AtomicLong();
-    AtomicLong completionTokens = new AtomicLong();
-    AtomicLong requestCount = new AtomicLong();
-    AtomicLong totalCostUnits = new AtomicLong();
-    volatile long lastFlushTime;
+`dateHour` 是小时级聚合桶。**不将 `billingScope` 或 `userId` 放入聚合键**——`billingScope` 由 ApiKey 静态绑定，同一 Key 的所有事件必然路由到同一余额池；`userId` 是审计维度而非扣费维度。
+
+**窗口累加器（WindowAccumulator）—— 只存聚合值，不存原始 Events：**
+
+```java
+public class WindowAccumulator {
+    // ─── token 用量（四维，对应四档定价）───
+    private final AtomicLong promptCacheHitTokens   = new AtomicLong(0);
+    private final AtomicLong promptCacheMissTokens  = new AtomicLong(0);
+    private final AtomicLong promptCacheWriteTokens = new AtomicLong(0);
+    private final AtomicLong completionTokens       = new AtomicLong(0);
+
+    // ─── 计数 ───
+    private final AtomicLong requestCount = new AtomicLong(0);
+
+    // ─── 事件 ID 集合（用于 Redis Lua 幂等去重）───
+    private final Set<String> eventIds = ConcurrentHashMap.newKeySet(64);
+
+    // ─── 最后刷新时间 ───
+    private volatile long lastFlushTimeMillis = System.currentTimeMillis();
+
+    public void accumulate(BillingEvent event) {
+        promptCacheHitTokens.addAndGet(event.promptCacheHitTokens());
+        promptCacheMissTokens.addAndGet(event.promptCacheMissTokens());
+        promptCacheWriteTokens.addAndGet(event.promptCacheWriteTokens());
+        completionTokens.addAndGet(event.completionTokens());
+        requestCount.incrementAndGet();
+        eventIds.add(event.eventId());
+        lastFlushTimeMillis = System.currentTimeMillis();
+    }
 }
 ```
 
-**刷新触发策略（满足任一即触发）：**
+**关键设计**：
+- `costUnits` **不在 accumulator 中预计算**——`model_price` 可能在事件到达和批量刷新之间被 Admin 更新。正确的做法是在 flushSnapshot 时统一用最新 `model_price` 计算所有行的 `costUnits`。
+- 所有 Consumer Threads 共享**同一个** `ConcurrentHashMap`。`AtomicLong.addAndGet` 是 CPU 级别的 CAS 操作，无需锁。相同 `AggregateKey` 的事件即使被不同线程消费也会原子合并。
 
-1. **时间触发**：距离上次刷新超过 5 秒（保障低峰期账单延迟可控）。
-2. **容量触发**：`ConcurrentHashMap` 中累积的聚合 Key 超过 1000 个（控制内存使用）。
-3. **积压触发**：未处理事件总数超过 10000 个（高峰期保护）。
+#### 4.5.2 双缓冲 Swap 机制
 
-**双缓冲 Swap 机制：**
-
-之所以不直接在遍历时 `clear()` Map，是因为遍历期间新事件仍可能写入——会导致数据丢失。正确做法：
+**不能直接在遍历时 `clear()` Map**——遍历期间新事件可能写入不同的 Key，`ConcurrentHashMap` 的弱一致性迭代器可能遗漏这些写入。正确做法是 swap 引用：
 
 ```java
-// 创建快照，原子替换，然后异步处理快照
-//ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot = activeMap;
-//activeMap = new ConcurrentHashMap<>();
-//executor.submit(() -> flushSnapshot(snapshot));
+public class BillingAggregator {
+    // 当前活跃 Map —— Consumer 线程直接写入
+    private volatile ConcurrentHashMap<AggregateKey, WindowAccumulator> activeMap
+        = new ConcurrentHashMap<>();
+
+    // 刷新：原子替换，然后异步处理快照
+    public void flushAll() {
+        // 1. 原子交换
+        ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot = activeMap;
+        activeMap = new ConcurrentHashMap<>();
+
+        // 2. 异步处理
+        executorService.submit(() -> flushSnapshot(snapshot));
+    }
+
+    private void flushSnapshot(
+        ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot
+    ) {
+        if (snapshot.isEmpty()) return;
+
+        // 3. 遍历 snapshot，逐行拍下累加器快照
+        List<BatchRow> batch = new ArrayList<>(snapshot.size());
+        for (var entry : snapshot.entrySet()) {
+            AggregateKey key = entry.getKey();
+            WindowAccumulator acc = entry.getValue();
+            Snapshot snap = new Snapshot(
+                acc.promptCacheHitTokens.getAndSet(0),
+                acc.promptCacheMissTokens.getAndSet(0),
+                acc.promptCacheWriteTokens.getAndSet(0),
+                acc.completionTokens.getAndSet(0),
+                acc.requestCount.getAndSet(0),
+                Set.copyOf(acc.eventIds)
+            );
+
+            // 4. 查 model_price 缓存 → 计算 costUnits（四档定价）
+            long costUnits = computeCost(key.modelName(), key.channelId(), snap);
+
+            batch.add(new BatchRow(key, snap, costUnits));
+        }
+
+        // 5. 批量 Redis Lua 扣减
+        List<Long> results = batchRedisDeduct(batch);
+
+        // 6. 只有成功的行写入 MySQL（幂等跳过的行不写）
+        List<BatchRow> succeeded = filterSucceeded(batch, results);
+        batchInsertLedgers(succeeded);
+
+        // 7. 提交 Kafka offset（at-least-once）
+        kafkaConsumer.commitSync();
+    }
+}
 ```
 
-**关键设计：**
+swap 后 `activeMap` 是一个全新的空 Map，新的 Kafka 事件不会影响 snapshot 的遍历。
 
-- Gateway 不直接做复杂扣费。
-- Gateway 发出的 `BillingEvent` 携带 `api_key_id`、`tenant_id`、`user_id`、`billing_scope`，以及三类 prompt 缓存 token 用量（`promptCacheHitTokens`、`promptCacheMissTokens`、`promptCacheWriteTokens`）。`costUnits` 填 0，由 Billing Engine 读取 `model_price` 后计算实际费用——Gateway 只负责如实上报原始用量，不感知定价策略。
-  - `TENANT` → 扣减 `balance:tenant:{tenantId}`，`billing_ledger.balance_entity_type = TENANT`，`balance_entity_id = tenantId`
-  - `USER`   → 扣减 `balance:user:{userId}`，`billing_ledger.balance_entity_type = USER`，`balance_entity_id = userId`
-- Billing Engine 按 `(tenantId, apiKeyId, model, channelId, dateHour)` 聚合，大幅减少 Redis 往返和网络 IO。聚合键不区分 `billing_scope`——同一 Key 的所有事件必然路由到同一余额池。
-- Billing Engine 扣费时以 `(billingEvent.modelName, billingEvent.channelId)` 查 `model_price`，实现**渠道级精准定价**。同一 gateway 模型名通过不同渠道提供服务时，各自使用对应渠道的定价策略——这在 cost passthrough 模式下尤为关键（百炼和 DeepSeek 采购价不同，内部结算价也不同）。定价变更时 Billing Engine 异步拉取 Redis 最新缓存后自然生效，无需通知 Gateway。
-- 批量 Redis Lua 扣费：一条 Lua 脚本处理一个批次的余额操作，保证原子性。
-- MySQL 批量 INSERT 账单流水：一个 batch 写入多条 ledger 记录。
-- Kafka offset 在批量刷新 **成功后** 提交（at-least-once），确保进程崩溃时未计费事件可重放。
-- 优雅关闭时注册 ShutdownHook，flush 剩余未处理数据。
-- Redis Lua 脚本以 `requestId` 做幂等键，防止 Kafka 重放导致的重复扣费。
+#### 4.5.3 刷新触发策略（满足任一即触发）
 
-**第二阶段升级路径（压测后发现 GC 或吞吐瓶颈时）：**
+1. **时间触发**（保障低峰期账单延迟可控）：独立线程每 1 秒检查，发现任意 accumulator 距离上次刷新超过 5 秒即触发。
+2. **容量触发**（控制内存使用）：`activeMap.size()` 累积的聚合 Key 数量超过 1000 个。
+3. **积压触发**（高峰期保护）：未处理事件总数（`AtomicLong` 计数器，每次 `accumulate()` 递增）超过 10000 个。
 
-- 引入 Disruptor RingBuffer 替代 `ConcurrentHashMap` 的 Key 对象分配。
-- 对象池复用 `AggregateKey` / `WindowAccumulator`。
-- 架构上聚合逻辑和刷新机制不变，只替换中间的缓冲实现。
+#### 4.5.4 多档定价计算
+
+```java
+private long computeCost(String modelName, long channelId, Snapshot snap) {
+    // 从 Redis 缓存获取 (modelName, channelId) 的最新定价
+    ModelPrice price = priceCache.get(modelName, channelId);
+
+    long cost = 0;
+    cost += snap.cacheHitTokens()   * price.promptPriceCacheHitPer1m()   / 1_000_000L;
+    cost += snap.cacheMissTokens()  * price.promptPricePer1m()           / 1_000_000L;
+    cost += snap.cacheWriteTokens() * price.promptPriceCacheWritePer1m() / 1_000_000L;
+    cost += snap.completionTokens() * price.completionPricePer1m()       / 1_000_000L;
+    return cost;
+}
+```
+
+定价在 **flush 时查询 Redis 最新缓存**，而非在 Kafka 消费时。Admin 可在事件投递和 flush 之间修改 `model_price`，Billing Engine 始终使用 flush 时的最新价格——内部结算价格实时生效，不需要通知 Gateway。
+
+#### 4.5.5 批量 Redis Lua 原子扣减
+
+一条 Lua 脚本处理一个批次（多条 BatchRow）。每 4 个 ARGV 为一组：`{entityType, entityId, amount, eventId}`。
+
+```lua
+-- batch_deduct.lua
+local idx = 1
+while idx <= #ARGV do
+    local entityType = ARGV[idx]
+    local entityId   = tonumber(ARGV[idx + 1])
+    local amount     = tonumber(ARGV[idx + 2])
+    local eventId    = ARGV[idx + 3]
+
+    -- 幂等键：balance:power:{entityType}:{entityId}:{eventId}
+    local powerKey = "balance:power:" .. entityType .. ":" .. entityId .. ":" .. eventId
+
+    if redis.call('EXISTS', powerKey) == 0 then
+        local balanceKey = "balance:" .. entityType .. ":" .. entityId
+        local current = tonumber(redis.call('GET', balanceKey) or "0")
+        local after = current - amount
+        redis.call('SET', balanceKey, after)
+        -- 幂等标记 TTL 7 天，覆盖 Kafka 最大重放窗口
+        redis.call('SETEX', powerKey, 604800, "1")
+        results[idx] = {1, after}
+    else
+        results[idx] = {0, 0}  -- already processed, skip
+    end
+    idx = idx + 4
+end
+return results
+```
+
+**幂等键 `balance:power:{entityType}:{entityId}:{eventId}`** 阻止 Kafka 重放导致的重复扣费。TTL 7 天自动过期，无需定时清理。Kafka offset 在 Redis Lua 扣减和 MySQL 账本**都成功写入后**才提交——at-least-once delivery + idempotent processing。
+
+#### 4.5.6 批量 MySQL 写入
+
+```java
+private void batchInsertLedgers(List<BatchRow> succeeded) {
+    List<BillingLedger> ledgers = succeeded.stream()
+        .map(row -> toLedger(row))  // ledger_type = "AGGREGATE"
+        .toList();
+    billingLedgerMapper.insert(ledgers);  // 单条 SQL 多行 INSERT
+}
+```
+
+- `ledger_type = "AGGREGATE"`（聚合型，非逐事件型）
+- `ledger_no` 唯一流水号防止重复 INSERT
+- `date_hour` = AggregateKey.dateHour（UTC 小时桶）
+
+#### 4.5.7 优雅关闭
+
+```java
+@PreDestroy
+public void shutdown() {
+    kafkaConsumer.pause();           // 停消费
+    flushAll();                      // flush 剩余数据
+    executor.awaitTermination(30s);  // 等待异步 flush 完成
+    kafkaConsumer.commitSync();      // 最后提交 offset
+    kafkaConsumer.close();
+}
+```
+
+#### 4.5.8 整体数据流总结
+
+```
+Gateway → Kafka Topic (每条请求一条消息, no partition key)
+  │
+  ▼ Consumer Threads 消费
+  │  聚合键: (tenantId, apiKeyId, modelName, channelId, dateHour)
+  │  累加器: AtomicLong CAS 原子合并 (共享 ConcurrentHashMap)
+  │
+  ▼ 触发条件 → Double Buffer Swap → 异步 flush
+  │  1. 查 model_price Redis 缓存 → 四档定价计算 costUnits
+  │  2. 构造 BatchRow 列表
+  │  3. Redis Lua batch_deduct → 幂等键防重扣
+  │  4. MySQL batch INSERT billing_ledger
+  │  5. Kafka commit offset
+  │
+  ▼ 第二阶段升级路径
+    压测发现 GC/吞吐瓶颈 → Disruptor RingBuffer + 对象池
+    聚合逻辑和刷新机制不变，仅替换缓冲中间件
+```
+
+#### 4.5.9 与其他服务的协作
+
+| 数据依赖 | 来源 | 读取方式 |
+|---|---|---|
+| `(modelName, channelId)` → 四档单价 | Admin `model_price` 表 | Redis `config:model:price:{name}:{channelId}` |
+| `(entityType, entityId)` → 当前余额 | Admin `balance` 表 | Redis `balance:{entityType}:{entityId}` |
+| `BillingEvent` 流 | Go Gateway | Kafka `ark.billing.events` topic |
+| idle 扣费后余额快照 | Billing Engine | 写回 Redis `balance:{entityType}:{entityId}` |
+| 扣费流水持久化 | Billing Engine | 批量 INSERT `billing_ledger` |
 
 ---
 
@@ -924,6 +1119,7 @@ Alpha 版本完成后，不建议马上进入生产。还需要继续补齐：
 - K8s 部署。
 - 压测报告。
 - 安全审计。
+- SSE 压测阶梯 ramp-up（`sse-loadtest`）与有效 Gateway pprof 基线归档。
 
 ---
 
@@ -1589,9 +1785,122 @@ Phase 2 中，每个 Gateway 进程独立构建哈希环——从 Redis 读取 `
 □ Failover 测试：mock 主渠道熔断 → 顺时针步进到相邻渠道
 □ 缓存效果验证：连续 100 次相同 Agent 请求 → 99% 命中同一渠道
 □ 性能基准：hash key 提取 + 哈希环查找 P99 < 50μs
+□ 真实上游 SSE 压测：sse-loadtest + pprof-capture（见下文基准）
 ```
 
----
+##### 压测工具链（Gateway 仓库）
+
+| 工具 | 路径 | 用途 |
+|------|------|------|
+| 离线 mock 压测 | `gateway/cmd/perftest` | mock upstream；SSE 并发探测、Failover、路由分布、哈希环微基准 |
+| 真实 SSE 压测 | `gateway/cmd/sse-loadtest` | 对运行中 Gateway 发起真实 `POST /v1/chat/completions` 流式请求 |
+| pprof 采集 | `gateway/cmd/pprof-capture` | 压测期间采集 CPU / heap / allocs / goroutine |
+| pprof 服务 | 环境变量 `GATEWAY_PPROF_ADDR` | 独立端口暴露 `/debug/pprof/`（默认关闭；推荐 `127.0.0.1:6061`，避开 6060 被 cpolar 等占用） |
+
+**推荐流程：**
+
+```powershell
+# 终端 1：Gateway（务必绑定 profiling 端口，且确认未被其他进程占用）
+$env:GATEWAY_PPROF_ADDR="127.0.0.1:6061"
+go run ./cmd/gateway
+
+# 校验 pprof 指向 Gateway（cmdline 应含 gateway.exe，而非 cpolar/iris）
+curl http://127.0.0.1:6061/debug/pprof/cmdline
+
+# 终端 2：压测 + 采集
+$env:GATEWAY_API_KEY="sk-..."
+go run ./cmd/pprof-capture `
+  -pprof http://127.0.0.1:6061 `
+  -gateway http://127.0.0.1:8080 `
+  -concurrency 300 -cpu-seconds 30 `
+  -body-file ./cmd/sse-loadtest/example_request.json `
+  -out ./profiles
+
+# 分析（Windows 若 8081 被系统保留，改用 18081）
+go tool pprof -top ./profiles/cpu.prof
+go tool pprof -http=:18081 ./profiles/cpu.prof
+```
+
+##### Alpha 压测基准（2026-07-07，Windows 开发机，真实上游）
+
+请求体：`chat-premium` 流式、`max_tokens=2048`（见 `gateway/cmd/sse-loadtest/example_request.json`）。
+
+| 场景 | 并发 | 地址 | 成功率 | TTFB p50 | 整流 p50 | 墙钟 | 说明 |
+|------|------|------|--------|----------|----------|------|------|
+| 真实上游长回答 | 20 | `localhost:8080` | 100% | 607ms | 17.0s | ~29s | 平均 ~79KB / 273 chunks |
+| 瞬时 burst 失败 | 280 | `localhost:8080`（IPv6 `[::1]`） | 88.9% | — | — | ~1.8s | 31 个 TCP `connection refused`（建连阶段） |
+| 真实上游 | 300 | `127.0.0.1:8080` | 100% | 647ms | 12.6s | ~28.4s | 首次 300 并发通过（无 pprof 有效样本） |
+| **真实上游 + pprof** | **300** | **`127.0.0.1:8080`** | **100%** | **325ms** | **10.4s** | **~20.7s** | **平均 ~275KB / 949 chunks；有效 `gateway.exe` profile** |
+| mock 微基准 | — | 进程内 | — | — | — | — | hash key + 哈希环 avg < 50µs（`cmd/perftest -scenario=routing`） |
+
+**结论（数据面）：**
+
+1. **Gateway 在 300 路并发真实 SSE 下可稳定转发**（`127.0.0.1`、100% 成功）；热路径未观察到 HTTP 5xx 或断流。
+2. **TTFB p50 ~325–650ms、整流 p50 ~10–13s 主要由上游 LLM 与网络 I/O 决定**；同一并发下 TTFB 波动来自上游排队/渠道差异，非 Gateway 本地计算瓶颈。
+3. **Windows 压测注意点**：
+   - 客户端目标地址用 **`127.0.0.1`**，避免 `localhost` → IPv6 瞬时建连队列溢出；
+   - 瞬时零 ramp-up 存在 **listen backlog 上限**（实测约 270–280）；生产化应增加 `-ramp` 阶梯加压。
+4. **吞吐（req/s）仅作参考**：`并发数 / 最慢流完成时间`；300 并发下约 10–14 req/s，不能代表 Gateway QPS 上限。
+
+##### pprof 分析结论（2026-07-07，`GATEWAY_PPROF_ADDR=127.0.0.1:6061`，300 并发 + 30s CPU）
+
+**采集有效性：** `cpu.prof` 显示 `File: gateway.exe`，30s 内 **Total samples = 19.01s（63.37% CPU）**，确认采到 Gateway 进程。6060 端口若被 cpolar 占用会得到空 CPU / 错误 heap（已踩坑，改用 6061）。
+
+**CPU 热点（cum 占比，符合 SSE 代理预期）：**
+
+| 栈 / 函数 | cum | 解读 |
+|-----------|-----|------|
+| `openai.(*Handler).ChatCompletions` | ~85% | 请求入口，含鉴权后进入 SSE 代理 |
+| `sse.(*Proxy).failoverLoop` / `streamOnce` | ~83% | 上游连接 + 流式转发主路径 |
+| `sse.forwardRemainingLines` | ~82% | 行级 SSE 读取循环（设计内热点） |
+| `sse.writeSSELine` + `http.response.Flush` | ~79% | 每行 flush 写回客户端（符合 Alpha「逐 chunk flush」 invariant） |
+| `runtime.cgocall` / `syscall.WSASend` | ~85% flat | **Windows 网络 I/O 系统调用**，CPU 大量阻塞在写 socket，属 I/O 型负载 |
+| `auth.AuthenticateGatewayKey` + Redis `Get` | ~0.1s 级 | 鉴权仅在流开始前，**不在热路径占比中** |
+| `runtime.gcDrain` | ~6% | 300 并发下有一定 GC 压力，可接受 |
+
+**结论：** Gateway 热路径 CPU 时间花在 **「读上游 SSE → 写客户端 → Flush」** 上，与 `PROJECT_FINAL_PLAN` 的 SSE 设计一致；**未发现 MySQL 同步、Billing 同步写库占 CPU**（Billing 异步 goroutine 未进入 top）。
+
+**Heap 快照（压测结束后 ~39MB inuse）：**
+
+| 来源 | 占比 | 解读 |
+|------|------|------|
+| `bufio.NewReaderSize` / `NewWriterSize` | ~54% | 每条 SSE 连接的上/下游 bufio（300 并发 × 双 bufio，预期内） |
+| Redis `ConnPool.dialConn` | ~46% cum |  burst 鉴权/限流/余额预检触发 **大量 Redis 连接分配**；生产化可优化连接池 `PoolSize` / 复用 |
+| `sse.streamOnce` | ~5% cum | 单连接代理对象 |
+| Kafka `segmentio/kafka-go` | ~3% | Billing 异步 producer 背景连接，不在 SSE flush 路径 |
+
+**Goroutine 快照说明：** 采集时仅 **17 个 goroutine**，因 `pprof-capture` 在 **压测结束（~21s）后才拉 heap/goroutine**，300 条 SSE 连接已关闭。要看压测高峰 goroutine 数，应在压测进行中手动执行：
+
+```powershell
+curl -o goroutine_peak.prof http://127.0.0.1:6061/debug/pprof/goroutine
+```
+
+##### pprof 采集注意事项
+
+| 现象 | 原因 | 处理 |
+|------|------|------|
+| `cpu.prof` 显示 `Total samples = 0` | pprof 端口不是 Gateway | `curl .../debug/pprof/cmdline` 确认 `gateway.exe` |
+| `heap`/`goroutine` 出现 `cpolar`、`iris` | **6060 被其他进程占用** | 改用 `127.0.0.1:6061` 或释放端口 |
+| `goroutine.prof` 仅 ~17 个 | 快照在压测**结束后**采集 | 压测进行中手动 curl goroutine |
+| `go tool pprof -http=:8081` bind 失败 | Windows 保留端口 | 改用 `-http=:18081` 或 `-top` |
+
+**后续优化方向（非 Alpha 阻塞）：**
+
+- Redis 连接池参数调优，降低 burst 下 `dialConn` 堆占用；
+- 生产环境 pprof 绑定 `127.0.0.1` + 非默认端口，禁止公网暴露；
+- `sse-loadtest` 增加 `-ramp` 阶梯加压，区分「瞬时 backlog 上限」与「稳定并发容量」；
+- 可选：压测期间定时拉 goroutine，合并进 `pprof-capture`。
+
+##### Phase 2.7 验收状态（截至 2026-07-07）
+
+- [x] mock Failover / 路由分布 / 哈希微基准（`cmd/perftest`）
+- [x] 真实上游 SSE 并发 300（`sse-loadtest`，`127.0.0.1`）
+- [x] pprof 工具链接入（`GATEWAY_PPROF_ADDR` + `pprof-capture`）
+- [x] 有效 Gateway CPU/heap profile 归档（`6061` + `gateway.exe`，见 `profiles/`）
+- [ ] 压测高峰期 goroutine 快照（需采集中手动 curl 或增强 capture）
+- [ ] 阶梯 ramp-up 压测报告（生产化待办）
+- [ ] Redis 限流压测与 Billing 闭环压测（与 Billing Engine 联调项）
+
 
 ### 5. 关键设计决策
 

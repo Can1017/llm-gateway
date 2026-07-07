@@ -46,7 +46,8 @@ public class GatewayConfigNotifier {
     }
 
     public void notifyModelPriceChanged(String modelName, Long channelId) {
-        notifyChanged("MODEL_PRICE", "MODEL_PRICE_UPDATED", modelName + ":" + channelId);
+        String resourceId = channelId == null ? modelName : modelName + ":" + channelId;
+        notifyChanged("MODEL_PRICE", "MODEL_PRICE_UPDATED", resourceId);
     }
 
     private void notifyChanged(String configType, String eventType, String resourceId) {

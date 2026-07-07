@@ -204,6 +204,7 @@ func newBed(t bedReporter, mocks []*MockUpstream, opts ...BedOption) *Bed {
 		nil,
 		bed.ChannelRouter,
 		sseProxy,
+		nil,
 	)
 
 	mux := http.NewServeMux()

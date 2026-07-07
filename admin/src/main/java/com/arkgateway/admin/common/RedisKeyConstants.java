@@ -43,6 +43,9 @@ public final class RedisKeyConstants {
     }
 
     public static String configModelPrice(String modelName, Long channelId) {
-        return CONFIG_MODEL_PRICE_PREFIX + modelName + ":" + channelId;
+        if (channelId != null && channelId > 0) {
+            return CONFIG_MODEL_PRICE_PREFIX + modelName + ":" + channelId;
+        }
+        return CONFIG_MODEL_PRICE_PREFIX + modelName;
     }
 }

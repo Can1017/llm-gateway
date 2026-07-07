@@ -20,6 +20,7 @@ import {
   updateRateLimitPolicy,
 } from '@/api/rateLimitPolicies'
 import JsonPanel from '@/components/JsonPanel.vue'
+import TenantSelect from '@/components/lookup/TenantSelect.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import PolicyBoundKeysModal from '@/components/PolicyBoundKeysModal.vue'
 import StatusTag from '@/components/StatusTag.vue'
@@ -174,7 +175,7 @@ async function submitForm() {
       message.success('更新成功')
     } else {
       if (!form.tenantId) {
-        message.warning('请填写租户 ID')
+        message.warning('请选择租户')
         return
       }
       const data = await createRateLimitPolicy({
@@ -209,12 +210,11 @@ onMounted(loadData)
     </PageHeader>
 
     <n-space style="margin-bottom: 12px">
-      <n-input-number
+      <TenantSelect
         v-if="auth.isSuperAdmin"
         v-model:value="filters.tenantId"
-        placeholder="租户 ID"
-        clearable
-        style="width: 140px"
+        placeholder="选择租户"
+        style="width: 220px"
       />
       <n-input v-model:value="filters.keyword" placeholder="策略名称" clearable style="width: 200px" />
       <n-select
@@ -247,8 +247,8 @@ onMounted(loadData)
       style="width: 520px"
     >
       <n-form :model="form" label-placement="left" label-width="110">
-        <n-form-item v-if="!editing && auth.isSuperAdmin" label="租户 ID" required>
-          <n-input-number v-model:value="form.tenantId" :min="1" style="width: 100%" />
+        <n-form-item v-if="!editing && auth.isSuperAdmin" label="租户" required>
+          <TenantSelect v-model:value="form.tenantId" :clearable="false" />
         </n-form-item>
         <n-form-item label="名称" required>
           <n-input v-model:value="form.name" />

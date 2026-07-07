@@ -51,6 +51,12 @@ export interface BalanceTopUpRequest {
   amountUnits: number
 }
 
+export interface LookupOption {
+  id: number
+  label: string
+  description: string | null
+}
+
 export interface ApiKeyResponse {
   id: number
   tenantId: number
@@ -315,7 +321,7 @@ export interface UpdateCapabilityModelRequest {
 export interface ModelPriceResponse {
   id: number
   modelName: string
-  channelId: number
+  channelId: number | null
   promptPricePer1m: number
   promptPriceCacheHitPer1m: number
   promptPriceCacheWritePer1m: number
@@ -328,7 +334,7 @@ export interface ModelPriceResponse {
 
 export interface CreateModelPriceRequest {
   modelName: string
-  channelId: number
+  channelId?: number | null
   promptPricePer1m: number
   promptPriceCacheHitPer1m: number
   promptPriceCacheWritePer1m: number

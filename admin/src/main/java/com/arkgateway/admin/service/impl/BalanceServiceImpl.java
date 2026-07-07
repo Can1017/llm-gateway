@@ -21,6 +21,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 
 import java.util.Objects;
 
@@ -62,7 +63,7 @@ public class BalanceServiceImpl implements BalanceService {
     public BalanceResponse getTenantBalance(Long tenantId, AdminUserContext operator) {
         assertCanReadTenantBalance(operator, tenantId);
         requireEnabledTenant(tenantId);
-        return toResponse(requireBalance(BalanceEntityType.TENANT, tenantId));
+        return toResponseWithLiveBalance(requireBalance(BalanceEntityType.TENANT, tenantId));
     }
 
     @Override
@@ -71,19 +72,20 @@ public class BalanceServiceImpl implements BalanceService {
         assertSuperAdmin(operator);
         requireEnabledTenant(tenantId);
         Balance balance = getOrCreateBalance(BalanceEntityType.TENANT, tenantId);
-        balance.setBalanceUnits(balance.getBalanceUnits() + request.amountUnits());
+        long afterUnits = resolveLiveBalanceUnits(balance) + request.amountUnits();
+        balance.setBalanceUnits(afterUnits);
         balanceMapper.updateById(balance);
         syncRedisSnapshot(balance);
         log.info("Tenant balance topped up: tenantId={}, amount={}, after={}, by={}",
-                tenantId, request.amountUnits(), balance.getBalanceUnits(), operator.username());
-        return toResponse(requireBalance(BalanceEntityType.TENANT, tenantId));
+                tenantId, request.amountUnits(), afterUnits, operator.username());
+        return toResponseWithLiveBalance(balance);
     }
 
     @Override
     public BalanceResponse getUserBalance(Long userId, AdminUserContext operator) {
         InternalUser user = requireInternalUser(userId);
         assertCanManageUserBalance(operator, user.getTenantId());
-        return toResponse(requireBalance(BalanceEntityType.USER, userId));
+        return toResponseWithLiveBalance(requireBalance(BalanceEntityType.USER, userId));
     }
 
     @Override
@@ -92,18 +94,19 @@ public class BalanceServiceImpl implements BalanceService {
         InternalUser user = requireInternalUser(userId);
         assertCanManageUserBalance(operator, user.getTenantId());
         Balance balance = getOrCreateBalance(BalanceEntityType.USER, userId);
-        balance.setBalanceUnits(balance.getBalanceUnits() + request.amountUnits());
+        long afterUnits = resolveLiveBalanceUnits(balance) + request.amountUnits();
+        balance.setBalanceUnits(afterUnits);
         balanceMapper.updateById(balance);
         syncRedisSnapshot(balance);
         log.info("User balance topped up: userId={}, amount={}, after={}, by={}",
-                userId, request.amountUnits(), balance.getBalanceUnits(), operator.username());
-        return toResponse(requireBalance(BalanceEntityType.USER, userId));
+                userId, request.amountUnits(), afterUnits, operator.username());
+        return toResponseWithLiveBalance(balance);
     }
 
     private Balance getOrCreateBalance(BalanceEntityType entityType, Long entityId) {
         Balance existing = findBalance(entityType, entityId);
         if (existing != null) {
-            syncRedisSnapshot(existing);
+            ensureRedisInitialized(existing);
             return existing;
         }
 
@@ -134,6 +137,34 @@ public class BalanceServiceImpl implements BalanceService {
         return balanceMapper.selectOne(new LambdaQueryWrapper<Balance>()
                 .eq(Balance::getEntityType, entityType.name())
                 .eq(Balance::getEntityId, entityId));
+    }
+
+    private void ensureRedisInitialized(Balance balance) {
+        String redisKey = resolveRedisKey(balance.getEntityType(), balance.getEntityId());
+        if (redisKey == null) {
+            return;
+        }
+        if (!Boolean.TRUE.equals(stringRedisTemplate.hasKey(redisKey))) {
+            syncRedisSnapshot(balance);
+        }
+    }
+
+    private long resolveLiveBalanceUnits(Balance balance) {
+        String redisKey = resolveRedisKey(balance.getEntityType(), balance.getEntityId());
+        if (redisKey == null) {
+            return balance.getBalanceUnits();
+        }
+        String raw = stringRedisTemplate.opsForValue().get(redisKey);
+        if (!StringUtils.hasText(raw)) {
+            ensureRedisInitialized(balance);
+            return balance.getBalanceUnits();
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException ex) {
+            log.warn("Invalid balance in redis key={} value={}", redisKey, raw);
+            return balance.getBalanceUnits();
+        }
     }
 
     private void syncRedisSnapshot(Balance balance) {
@@ -204,11 +235,11 @@ public class BalanceServiceImpl implements BalanceService {
         return user;
     }
 
-    private BalanceResponse toResponse(Balance balance) {
+    private BalanceResponse toResponseWithLiveBalance(Balance balance) {
         return new BalanceResponse(
                 balance.getEntityType(),
                 balance.getEntityId(),
-                balance.getBalanceUnits(),
+                resolveLiveBalanceUnits(balance),
                 balance.getFrozenUnits(),
                 balance.getCurrency(),
                 balance.getUpdatedAt()

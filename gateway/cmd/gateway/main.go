@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/balance"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/billing"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/config"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/openai"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/profiling"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/proxy/sse"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/ratelimit"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/router"
@@ -23,6 +25,7 @@ import (
 
 func main() {
 	addr := envOrDefault("GATEWAY_ADDR", ":8080")
+	pprofAddr := envOrDefault("GATEWAY_PPROF_ADDR", "")
 
 	redisStore, err := store.NewRedisFromEnv()
 	if err != nil {
@@ -57,7 +60,42 @@ func main() {
 		Logger:    gatewayLogger,
 		RateLimit: rateLimiter,
 	})
-	mux.HandleFunc("POST /v1/chat/completions", openai.NewHandler(gatewayLogger, redisStore, rateLimiter, balancePrecheck, channelRouter, sseProxy).ChatCompletions)
+
+	billingCfg := billing.LoadConfigFromEnv()
+	billingEmitter, err := billing.NewEmitter(billingCfg, gatewayLogger)
+	if err != nil {
+		log.Printf("kafka billing producer unavailable, falling back to local log: %v", err)
+		billingEmitter = billing.NewEmitterWithProducer(
+			billing.NewLogFallbackProducer(gatewayLogger),
+			gatewayLogger,
+			billingCfg.MaxRetries,
+		)
+	}
+	defer func() {
+		if err := billingEmitter.Close(); err != nil {
+			log.Printf("billing emitter close: %v", err)
+		}
+	}()
+
+	mux.HandleFunc("POST /v1/chat/completions", openai.NewHandler(
+		gatewayLogger,
+		redisStore,
+		rateLimiter,
+		balancePrecheck,
+		channelRouter,
+		sseProxy,
+		billingEmitter,
+	).ChatCompletions)
+
+	pprofCtx, stopPprof := context.WithCancel(context.Background())
+	defer stopPprof()
+	if pprofAddr != "" {
+		go func() {
+			if err := profiling.Run(pprofCtx, pprofAddr); err != nil {
+				log.Printf("pprof server: %v", err)
+			}
+		}()
+	}
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -76,6 +114,7 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 	stopConfigSync()
+	stopPprof()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

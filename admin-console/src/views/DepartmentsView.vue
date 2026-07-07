@@ -5,7 +5,6 @@ import {
   NForm,
   NFormItem,
   NInput,
-  NInputNumber,
   NModal,
   NSelect,
   NSpace,
@@ -16,6 +15,8 @@ import {
 import { computed, h, onMounted, reactive, ref } from 'vue'
 import { createDepartment, deleteDepartment, listDepartments, updateDepartment } from '@/api/departments'
 import JsonPanel from '@/components/JsonPanel.vue'
+import DepartmentSelect from '@/components/lookup/DepartmentSelect.vue'
+import TenantSelect from '@/components/lookup/TenantSelect.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -175,12 +176,11 @@ onMounted(loadData)
     </PageHeader>
 
     <n-space style="margin-bottom: 12px">
-      <n-input-number
+      <TenantSelect
         v-if="auth.isSuperAdmin"
         v-model:value="filters.tenantId"
-        placeholder="租户 ID"
-        clearable
-        style="width: 140px"
+        placeholder="选择租户"
+        style="width: 220px"
       />
       <n-input v-model:value="filters.keyword" placeholder="关键词" clearable style="width: 200px" />
       <n-select v-model:value="filters.status" :options="statusOptions" placeholder="状态" clearable style="width: 120px" />
@@ -202,8 +202,8 @@ onMounted(loadData)
 
     <n-modal v-model:show="showModal" preset="card" :title="editing ? '编辑部门' : '新建部门'" style="width: 480px">
       <n-form :model="form">
-        <n-form-item v-if="auth.isSuperAdmin && !editing" label="租户 ID">
-          <n-input-number v-model:value="form.tenantId" :min="1" style="width: 100%" />
+        <n-form-item v-if="auth.isSuperAdmin && !editing" label="租户" required>
+          <TenantSelect v-model:value="form.tenantId" :clearable="false" />
         </n-form-item>
         <n-form-item label="编码" required>
           <n-input v-model:value="form.code" :disabled="!!editing" />
@@ -211,8 +211,12 @@ onMounted(loadData)
         <n-form-item label="名称" required>
           <n-input v-model:value="form.name" />
         </n-form-item>
-        <n-form-item label="父部门 ID">
-          <n-input-number v-model:value="form.parentId" :min="1" style="width: 100%" />
+        <n-form-item label="父部门">
+          <DepartmentSelect
+            v-model:value="form.parentId"
+            :tenant-id="form.tenantId ?? auth.tenantId"
+            placeholder="留空为顶级部门"
+          />
         </n-form-item>
         <n-form-item v-if="editing" label="状态">
           <n-select v-model:value="form.status" :options="entityStatusNameOptions" />

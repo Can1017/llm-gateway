@@ -1,0 +1,130 @@
+package billing
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/auth"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/proxy/sse"
+)
+
+func TestNewEventCarriesTraceAndRequestIDs(t *testing.T) {
+	ctx, traceID, requestID := observability.BeginRequest(context.Background(), "client-req-1")
+	apiKey := auth.ApiKeyContext{
+		ApiKeyId:     10,
+		TenantId:     20,
+		BillingScope: "TENANT",
+	}
+	stats := &sse.Stats{
+		ChannelID:              3,
+		TotalTokens:            100,
+		PromptCacheHitTokens:   10,
+		PromptCacheMissTokens:  20,
+		PromptCacheWriteTokens: 5,
+		Failover:               true,
+	}
+
+	event := NewEvent(ctx, apiKey, "deepseek-flash", stats)
+	if event.TraceID != traceID {
+		t.Fatalf("TraceID = %q, want %q", event.TraceID, traceID)
+	}
+	if event.RequestID != "client-req-1" || requestID != "client-req-1" {
+		t.Fatalf("RequestID = %q", event.RequestID)
+	}
+	if event.APIKeyID != 10 || event.ChannelID != 3 || event.TotalTokens != 100 {
+		t.Fatalf("event = %+v", event)
+	}
+	if event.ModelName != "deepseek-flash" {
+		t.Fatalf("ModelName = %q", event.ModelName)
+	}
+	if event.CostUnits != 0 {
+		t.Fatalf("CostUnits = %d, want 0", event.CostUnits)
+	}
+
+	payload, err := json.Marshal(event)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if decoded["eventId"] == "" || decoded["modelName"] != "deepseek-flash" {
+		t.Fatalf("payload = %s", payload)
+	}
+}
+
+func TestEmitterProducesAsync(t *testing.T) {
+	producer := &LogProducer{}
+	emitter := NewEmitterWithProducer(producer, observability.NopLogger(), 0)
+
+	event := Event{
+		EventID:   "evt-1",
+		RequestID: "req-1",
+		TraceID:   "trace-1",
+		APIKeyID:  1,
+		ModelName: "text-budget",
+	}
+	emitter.Emit(context.Background(), event)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(producer.Events) == 1 {
+			if producer.Events[0].EventID != "evt-1" {
+				t.Fatalf("event = %+v", producer.Events[0])
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for async billing produce")
+}
+
+func TestEmitterRetriesAndLogsFallback(t *testing.T) {
+	producer := &LogProducer{Err: errors.New("kafka down")}
+	emitter := NewEmitterWithProducer(producer, observability.NopLogger(), 2)
+
+	event := Event{
+		EventID:   "evt-2",
+		RequestID: "req-2",
+		ModelName: "text-budget",
+	}
+	emitter.deliver(context.Background(), event)
+
+	if len(producer.Events) != 0 {
+		t.Fatalf("expected produce failures, got events=%+v", producer.Events)
+	}
+}
+
+func TestLoadConfigFromEnvDefaults(t *testing.T) {
+	t.Setenv("KAFKA_BILLING_ENABLED", "")
+	t.Setenv("KAFKA_BOOTSTRAP_SERVERS", "")
+	t.Setenv("KAFKA_BILLING_TOPIC", "")
+
+	cfg := LoadConfigFromEnv()
+	if !cfg.Enabled {
+		t.Fatalf("Enabled = false, want true")
+	}
+	if cfg.Topic != defaultTopic {
+		t.Fatalf("Topic = %q", cfg.Topic)
+	}
+	if len(cfg.BootstrapServers) != 1 || cfg.BootstrapServers[0] != defaultBootstrapServers {
+		t.Fatalf("BootstrapServers = %#v", cfg.BootstrapServers)
+	}
+}
+
+func TestLogFallbackProducer(t *testing.T) {
+	producer := NewLogFallbackProducer(observability.NopLogger())
+	err := producer.Produce(context.Background(), Event{
+		EventID:   "evt-3",
+		RequestID: "req-3",
+		ModelName: "text-budget",
+	})
+	if err != nil {
+		t.Fatalf("Produce: %v", err)
+	}
+}

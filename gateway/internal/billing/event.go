@@ -9,28 +9,29 @@ import (
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/proxy/sse"
 )
 
-// Event is the Gateway-side BillingEvent payload (Kafka produce is Step 12).
+// Event is the Gateway-side BillingEvent payload consumed by Java Billing Engine.
 type Event struct {
-	EventID                string `json:"event_id"`
-	RequestID              string `json:"request_id"`
-	TraceID                string `json:"trace_id"`
-	TenantID               int64  `json:"tenant_id"`
-	APIKeyID               int64  `json:"api_key_id"`
-	UserID                 int64  `json:"user_id,omitempty"`
-	BillingScope           string `json:"billing_scope"`
-	ChannelID              int64  `json:"channel_id"`
-	Model                  string `json:"model"`
-	PromptTokens           int    `json:"prompt_tokens"`
-	CompletionTokens       int    `json:"completion_tokens"`
-	TotalTokens            int    `json:"total_tokens"`
-	PromptCacheHitTokens   int    `json:"prompt_cache_hit_tokens"`
-	PromptCacheMissTokens  int    `json:"prompt_cache_miss_tokens"`
-	PromptCacheWriteTokens int    `json:"prompt_cache_write_tokens"`
+	EventID                string `json:"eventId"`
+	RequestID              string `json:"requestId"`
+	TraceID                string `json:"traceId"`
+	TenantID               int64  `json:"tenantId"`
+	APIKeyID               int64  `json:"apiKeyId"`
+	UserID                 int64  `json:"userId,omitempty"`
+	BillingScope           string `json:"billingScope"`
+	ChannelID              int64  `json:"channelId"`
+	ModelName              string `json:"modelName"`
+	PromptTokens           int    `json:"promptTokens"`
+	CompletionTokens       int    `json:"completionTokens"`
+	TotalTokens            int    `json:"totalTokens"`
+	PromptCacheHitTokens   int    `json:"promptCacheHitTokens"`
+	PromptCacheMissTokens  int    `json:"promptCacheMissTokens"`
+	PromptCacheWriteTokens int    `json:"promptCacheWriteTokens"`
 	Failover               bool   `json:"failover"`
-	CostUnits              int64  `json:"cost_units"`
+	CostUnits              int64  `json:"costUnits"`
 	Timestamp              int64  `json:"timestamp"`
 }
 
+// NewEvent builds a billing event from request context, API key, and proxy stats.
 func NewEvent(ctx context.Context, apiKey auth.ApiKeyContext, model string, stats *sse.Stats) Event {
 	traceID, _ := observability.TraceIDFromContext(ctx)
 	requestID, _ := observability.RequestIDFromContext(ctx)
@@ -42,7 +43,7 @@ func NewEvent(ctx context.Context, apiKey auth.ApiKeyContext, model string, stat
 		TenantID:     apiKey.TenantId,
 		APIKeyID:     apiKey.ApiKeyId,
 		BillingScope: apiKey.BillingScope,
-		Model:        model,
+		ModelName:    model,
 		CostUnits:    0,
 		Timestamp:    time.Now().UnixMilli(),
 	}

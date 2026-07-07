@@ -1,0 +1,111 @@
+package com.arkgateway.billing.service;
+
+import com.arkgateway.billing.domain.AggregateKey;
+import com.arkgateway.billing.domain.BatchRow;
+import com.arkgateway.billing.domain.BalanceTarget;
+import com.arkgateway.billing.domain.BalanceTargetResolver;
+import com.arkgateway.billing.domain.ModelPriceSnapshot;
+import com.arkgateway.billing.domain.WindowAccumulator;
+import com.arkgateway.billing.kafka.BillingOffsetTracker;
+import com.arkgateway.billing.persistence.BillingLedgerWriter;
+import com.arkgateway.billing.pricing.CostCalculator;
+import com.arkgateway.billing.pricing.ModelPriceCache;
+import com.arkgateway.billing.redis.BatchBalanceDeductor;
+import org.apache.kafka.common.TopicPartition;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+@Service
+public class BillingFlushService {
+
+    private static final Logger log = LoggerFactory.getLogger(BillingFlushService.class);
+
+    private final ModelPriceCache modelPriceCache;
+    private final CostCalculator costCalculator;
+    private final BatchBalanceDeductor batchBalanceDeductor;
+    private final BillingLedgerWriter billingLedgerWriter;
+    private final BillingOffsetTracker billingOffsetTracker;
+
+    public BillingFlushService(
+            ModelPriceCache modelPriceCache,
+            CostCalculator costCalculator,
+            BatchBalanceDeductor batchBalanceDeductor,
+            BillingLedgerWriter billingLedgerWriter,
+            BillingOffsetTracker billingOffsetTracker
+    ) {
+        this.modelPriceCache = modelPriceCache;
+        this.costCalculator = costCalculator;
+        this.batchBalanceDeductor = batchBalanceDeductor;
+        this.billingLedgerWriter = billingLedgerWriter;
+        this.billingOffsetTracker = billingOffsetTracker;
+    }
+
+    public void flushSnapshot(Map<AggregateKey, WindowAccumulator> snapshot, Map<TopicPartition, Long> offsetsSnapshot) {
+        List<BatchRow> batch = new ArrayList<>(snapshot.size());
+        for (Map.Entry<AggregateKey, WindowAccumulator> entry : snapshot.entrySet()) {
+            AggregateKey key = entry.getKey();
+            WindowAccumulator.AccumulatorSnapshot accSnapshot = entry.getValue().snapshotAndReset();
+            if (accSnapshot.requestCount() <= 0) {
+                continue;
+            }
+
+            ModelPriceSnapshot price;
+            try {
+                price = modelPriceCache.get(key.modelName(), key.channelId());
+                if (price == null) {
+                    log.error("skip flush row because model price cache miss model={} channelId={}", key.modelName(), key.channelId());
+                    continue;
+                }
+                BalanceTarget balanceTarget = BalanceTargetResolver.resolve(key, accSnapshot);
+                long costUnits = costCalculator.computeCost(key.modelName(), key.channelId(), price, accSnapshot);
+                batch.add(new BatchRow(
+                        key,
+                        accSnapshot,
+                        balanceTarget,
+                        costUnits,
+                        buildLedgerNo(key)
+                ));
+            } catch (Exception ex) {
+                log.error("failed to build billing batch row key={}", key, ex);
+            }
+        }
+
+        if (batch.isEmpty()) {
+            billingOffsetTracker.requestCommit(offsetsSnapshot);
+            return;
+        }
+
+        List<BatchBalanceDeductor.DeductResult> deductResults = batchBalanceDeductor.deductBatch(batch);
+        Set<String> succeededLedgerNos = new HashSet<>();
+        for (BatchBalanceDeductor.DeductResult result : deductResults) {
+            if (result.applied()) {
+                succeededLedgerNos.add(result.ledgerNo());
+            }
+        }
+
+        List<BatchRow> succeededRows = batch.stream()
+                .filter(row -> succeededLedgerNos.contains(row.ledgerNo()))
+                .toList();
+        if (!succeededRows.isEmpty()) {
+            billingLedgerWriter.writeBatch(succeededRows);
+            log.info("billing flush completed rows={} costUnits={}",
+                    succeededRows.size(),
+                    succeededRows.stream().mapToLong(BatchRow::costUnits).sum());
+        }
+
+        billingOffsetTracker.requestCommit(offsetsSnapshot);
+    }
+
+    private String buildLedgerNo(AggregateKey key) {
+        return "AGG-" + key.tenantId() + "-" + key.apiKeyId() + "-"
+                + key.channelId() + "-" + UUID.randomUUID();
+    }
+}

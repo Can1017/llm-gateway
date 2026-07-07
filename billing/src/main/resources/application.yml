@@ -21,6 +21,9 @@ spring:
     consumer:
       group-id: ${KAFKA_CONSUMER_GROUP:ark-billing}
       auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
 
 management:
   endpoints:
@@ -35,3 +38,8 @@ ark:
   billing:
     kafka:
       topic: ${KAFKA_BILLING_TOPIC:ark.billing.events}
+    aggregate:
+      max-idle-millis: 5000
+      max-keys: 1000
+      max-pending-events: 10000
+      flush-check-interval-millis: 1000

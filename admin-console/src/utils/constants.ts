@@ -59,6 +59,15 @@ export const formatDateTime = (value: string | null | undefined): string => {
   return value.replace('T', ' ').slice(0, 19)
 }
 
+/** 1 CNY = 100,000 micro-units (see docker/mysql/init.sql balance seed). */
+export const formatBalanceCny = (units: number | null | undefined): string => {
+  if (units == null) return '0.00'
+  return (units / 100_000).toLocaleString('zh-CN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })
+}
+
 export const formatModelList = (models: string[] | null | undefined): string => {
   if (!models?.length) return '-'
   return models.join(', ')

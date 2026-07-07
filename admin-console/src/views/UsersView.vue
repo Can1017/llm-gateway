@@ -16,12 +16,20 @@ import {
 import { computed, h, onMounted, reactive, ref } from 'vue'
 import { createUser, deleteUser, getUserBalance, listUsers, topUpUserBalance, updateUser } from '@/api/users'
 import JsonPanel from '@/components/JsonPanel.vue'
+import DepartmentSelect from '@/components/lookup/DepartmentSelect.vue'
+import TenantSelect from '@/components/lookup/TenantSelect.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useDebugPanel } from '@/composables/useDebugPanel'
-import type { InternalUserResponse } from '@/types/entities'
-import { entityStatusNameOptions, formatDateTime, statusOptions, userTypeOptions } from '@/utils/constants'
+import type { BalanceResponse, InternalUserResponse } from '@/types/entities'
+import {
+  entityStatusNameOptions,
+  formatBalanceCny,
+  formatDateTime,
+  statusOptions,
+  userTypeOptions,
+} from '@/utils/constants'
 
 const auth = useAuthStore()
 const message = useMessage()
@@ -35,8 +43,8 @@ const showModal = ref(false)
 const showBalanceModal = ref(false)
 const editing = ref<InternalUserResponse | null>(null)
 const balanceUser = ref<InternalUserResponse | null>(null)
-const balanceUnits = ref<number | null>(null)
-const topUpAmount = ref<number | null>(1000)
+const userBalance = ref<BalanceResponse | null>(null)
+const topUpAmount = ref<number | null>(null)
 
 const defaultTenantId = computed(() => (auth.isSuperAdmin ? null : auth.tenantId))
 
@@ -166,10 +174,10 @@ async function submitForm() {
 
 async function openBalance(row: InternalUserResponse) {
   balanceUser.value = row
+  userBalance.value = null
   try {
-    const bal = await getUserBalance(row.id)
-    balanceUnits.value = bal.balanceUnits
-    setDebugData(bal)
+    userBalance.value = await getUserBalance(row.id)
+    setDebugData(userBalance.value)
     showBalanceModal.value = true
   } catch (e) {
     message.error(e instanceof Error ? e.message : '查询余额失败')
@@ -177,11 +185,13 @@ async function openBalance(row: InternalUserResponse) {
 }
 
 async function handleTopUp() {
-  if (!balanceUser.value || !topUpAmount.value) return
+  if (!balanceUser.value || !topUpAmount.value || topUpAmount.value <= 0) {
+    message.warning('请输入有效充值金额')
+    return
+  }
   try {
-    const bal = await topUpUserBalance(balanceUser.value.id, { amountUnits: topUpAmount.value })
-    balanceUnits.value = bal.balanceUnits
-    setDebugData(bal)
+    userBalance.value = await topUpUserBalance(balanceUser.value.id, { amountUnits: topUpAmount.value })
+    setDebugData(userBalance.value)
     message.success('充值成功')
   } catch (e) {
     message.error(e instanceof Error ? e.message : '充值失败')
@@ -214,12 +224,11 @@ onMounted(loadData)
     </PageHeader>
 
     <n-space style="margin-bottom: 12px">
-      <n-input-number
+      <TenantSelect
         v-if="auth.isSuperAdmin"
         v-model:value="filters.tenantId"
-        placeholder="租户 ID"
-        clearable
-        style="width: 140px"
+        placeholder="选择租户"
+        style="width: 220px"
       />
       <n-input v-model:value="filters.keyword" placeholder="关键词" clearable style="width: 200px" />
       <n-select v-model:value="filters.status" :options="statusOptions" placeholder="状态" clearable style="width: 120px" />
@@ -241,8 +250,8 @@ onMounted(loadData)
 
     <n-modal v-model:show="showModal" preset="card" :title="editing ? '编辑用户' : '新建用户'" style="width: 480px">
       <n-form :model="form">
-        <n-form-item v-if="auth.isSuperAdmin && !editing" label="租户 ID">
-          <n-input-number v-model:value="form.tenantId" :min="1" style="width: 100%" />
+        <n-form-item v-if="auth.isSuperAdmin && !editing" label="租户" required>
+          <TenantSelect v-model:value="form.tenantId" :clearable="false" />
         </n-form-item>
         <n-form-item label="用户名" required>
           <n-input v-model:value="form.username" :disabled="!!editing" />
@@ -256,8 +265,11 @@ onMounted(loadData)
         <n-form-item label="类型">
           <n-select v-model:value="form.userType" :options="userTypeOptions" />
         </n-form-item>
-        <n-form-item label="部门 ID">
-          <n-input-number v-model:value="form.departmentId" :min="1" style="width: 100%" />
+        <n-form-item label="部门">
+          <DepartmentSelect
+            v-model:value="form.departmentId"
+            :tenant-id="form.tenantId ?? auth.tenantId"
+          />
         </n-form-item>
         <n-form-item v-if="editing" label="状态">
           <n-select v-model:value="form.status" :options="entityStatusNameOptions" />
@@ -273,9 +285,16 @@ onMounted(loadData)
 
     <n-modal v-model:show="showBalanceModal" preset="card" title="用户余额" style="width: 420px">
       <p v-if="balanceUser">用户：{{ balanceUser.username }} (ID: {{ balanceUser.id }})</p>
-      <p>当前余额：{{ balanceUnits ?? 0 }} units</p>
+      <p>可用余额：{{ userBalance?.balanceUnits ?? 0 }} units</p>
+      <p v-if="userBalance">
+        约合 {{ userBalance.currency }}：{{ formatBalanceCny(userBalance.balanceUnits) }}
+      </p>
+      <p>冻结：{{ userBalance?.frozenUnits ?? 0 }} units</p>
+      <p v-if="userBalance?.updatedAt" class="hint">
+        账本更新时间 {{ formatDateTime(userBalance.updatedAt) }}；可用余额来自 Redis 实时快照。
+      </p>
       <n-space style="margin-top: 12px">
-        <n-input-number v-model:value="topUpAmount" :min="1" />
+        <n-input-number v-model:value="topUpAmount" :min="1" placeholder="充值 units" />
         <n-button type="primary" @click="handleTopUp">充值</n-button>
       </n-space>
     </n-modal>
@@ -283,3 +302,11 @@ onMounted(loadData)
     <JsonPanel />
   </div>
 </template>
+
+<style scoped>
+.hint {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #888;
+}
+</style>

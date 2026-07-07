@@ -79,7 +79,7 @@ public class GatewayConfigCacheService {
     }
 
     public void evictModelPrice(String modelName, Long channelId) {
-        if (!StringUtils.hasText(modelName) || channelId == null) {
+        if (!StringUtils.hasText(modelName)) {
             return;
         }
         stringRedisTemplate.delete(RedisKeyConstants.configModelPrice(modelName, channelId));
