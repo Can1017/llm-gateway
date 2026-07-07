@@ -92,7 +92,7 @@ Proxy architecture: **shared `failoverLoop` + two attempt functions** (`streamOn
 
 **Both modes:**
 - Shared `failoverLoop`: resolveRoute (with exclude list) → try (streamOnce / syncOnce) → circuit callback → up to 8 attempts.
-- Log failover to console + `failover_events`; annotate `request_logs` with `upstream_source` and `failover`.
+- Log failover to console + `failover_events`; carry `failover` in Kafka BillingEvent for Billing Engine to persist `request_log`.
 
 ### Circuit breaker
 
@@ -186,6 +186,49 @@ Pricing is read from Redis `config:model:price:{modelName}:{channelId}` cache, a
 **Graceful shutdown**: Pause consumer → flush remaining activeMap → commit offset → close.
 
 **Phase 2 upgrade path**: If GC pressure or allocation rate proves problematic under load testing, replace `ConcurrentHashMap` with Disruptor RingBuffer + object-pooled `AggregateKey` / `WindowAccumulator`. Aggregation and flush logic remain unchanged — only the buffer medium changes.
+
+## Observability & Admin Analytics (Phase 3)
+
+**Data sources (already written, need query APIs only):**
+
+| Table | Written by | Query dimensions |
+|---|---|---|
+| `billing_ledger` | Billing Engine (aggregate flush) | tenant/api_key/model/channel/hour: cost, tokens, cache-hit rate, request count |
+| `request_log` | Billing Engine (batch from Kafka BillingEvent) | tenant/api_key/model/channel/status: TTFB, duration, tokens, HTTP status, failover flag — **Go Gateway 严禁直写** |
+| `failover_event` | Gateway (failoverLoop) | channel/trigger_reason: count, success rate, avg TTFB |
+
+**Admin REST APIs to add:**
+
+```
+GET  /api/stats/tenants/{id}/usage           — token/cost aggregation by model/user/department/channel/date
+GET  /api/stats/tenants/{id}/cache-hit-rate  — prompt cache hit % by model/user/department
+GET  /api/request-logs                       — paginated request audit log
+GET  /api/request-logs/{trace_id}            — single request detail
+GET  /api/failover-events                    — paginated failover audit log
+GET  /api/failover-events/summary            — per-channel failover KPIs
+GET  /api/billing/summary                    — overview: total cost, tokens, requests, active keys, top models/users, daily trend
+```
+
+**Permission model:**
+
+- `SUPER_ADMIN`: cross-tenant query on all endpoints
+- `TENANT_ADMIN`: only their own tenant on stats / request-logs / billing; no access to failover-events
+- All queries are read-only MySQL — no impact on Gateway hot path
+
+**Cache-hit rate formula:**
+```
+cacheHitPct = prompt_cache_hit_tokens / (cacheHit + cacheMiss + cacheWrite) × 100%
+```
+Used to optimize enterprise prompt engineering — low-hit departments get targeted optimization.
+
+**BI Agent integration:**
+These REST APIs become MCP Tools for the Agent (see `AGENT_INTEGRATION_PLAN.md`):
+- `query_cost_breakdown` → `GET /api/stats/{id}/usage`
+- `query_usage_trend` → `GET /api/stats/{id}/usage?group_by=date`
+- `query_budget_status` → `GET /api/billing/summary` + budget config
+- `detect_anomalies` → `GET /api/failover-events/summary` + `GET /api/request-logs` error rate aggregation
+
+No new data collection needed — all three tables are already being written by Gateway and Billing Engine.
 
 ## Code Placement
 

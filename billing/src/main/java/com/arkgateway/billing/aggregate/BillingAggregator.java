@@ -11,6 +11,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -24,6 +25,7 @@ public class BillingAggregator {
     private final BillingProperties properties;
     private final BillingFlushService flushService;
     private final BillingOffsetTracker offsetTracker;
+    private final RequestLogBuffer requestLogBuffer;
     private final AtomicReference<ConcurrentHashMap<AggregateKey, WindowAccumulator>> activeMap =
             new AtomicReference<>(new ConcurrentHashMap<>());
     private final AtomicLong pendingEvents = new AtomicLong();
@@ -31,11 +33,13 @@ public class BillingAggregator {
     public BillingAggregator(
             BillingProperties properties,
             BillingFlushService flushService,
-            BillingOffsetTracker offsetTracker
+            BillingOffsetTracker offsetTracker,
+            RequestLogBuffer requestLogBuffer
     ) {
         this.properties = properties;
         this.flushService = flushService;
         this.offsetTracker = offsetTracker;
+        this.requestLogBuffer = requestLogBuffer;
     }
 
     public boolean accumulate(BillingEvent event) {
@@ -53,6 +57,7 @@ public class BillingAggregator {
             log.debug("skip duplicate billing event eventId={}", event.eventId());
             return false;
         }
+        requestLogBuffer.offer(event);
 
         long pending = pendingEvents.incrementAndGet();
         maybeFlushByCapacity(map.size(), pending);
@@ -61,26 +66,32 @@ public class BillingAggregator {
 
     public void flushAll(String reason) {
         ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot = activeMap.getAndSet(new ConcurrentHashMap<>());
+        List<BillingEvent> requestLogEvents = requestLogBuffer.drain();
         pendingEvents.set(0);
-        if (snapshot.isEmpty()) {
+        if (snapshot.isEmpty() && requestLogEvents.isEmpty()) {
             return;
         }
-        log.info("billing flush triggered reason={} keys={}", reason, snapshot.size());
+        log.info("billing flush triggered reason={} keys={} requestLogs={}",
+                reason, snapshot.size(), requestLogEvents.size());
         var offsetsSnapshot = offsetTracker.snapshotPending();
-        flushService.flushSnapshot(snapshot, offsetsSnapshot);
+        flushService.flushSnapshot(snapshot, requestLogEvents, offsetsSnapshot);
     }
 
     public void flushIfStale() {
+        long maxIdleMillis = properties.getAggregate().getMaxIdleMillis();
+        boolean requestLogStale = requestLogBuffer.isStale(maxIdleMillis);
         ConcurrentHashMap<AggregateKey, WindowAccumulator> map = activeMap.get();
         if (map.isEmpty()) {
+            if (requestLogStale) {
+                flushAll("idle-timeout");
+            }
             return;
         }
 
-        long maxIdleMillis = properties.getAggregate().getMaxIdleMillis();
         long now = System.currentTimeMillis();
-        boolean stale = map.values().stream()
+        boolean billingStale = map.values().stream()
                 .anyMatch(acc -> now - acc.getLastEventMillis() >= maxIdleMillis);
-        if (stale) {
+        if (billingStale || requestLogStale) {
             flushAll("idle-timeout");
         }
     }
@@ -95,7 +106,9 @@ public class BillingAggregator {
 
     private void maybeFlushByCapacity(int keyCount, long pending) {
         BillingProperties.Aggregate aggregate = properties.getAggregate();
-        if (keyCount >= aggregate.getMaxKeys() || pending >= aggregate.getMaxPendingEvents()) {
+        if (keyCount >= aggregate.getMaxKeys()
+                || pending >= aggregate.getMaxPendingEvents()
+                || requestLogBuffer.size() >= aggregate.getMaxPendingEvents()) {
             flushAll("capacity-threshold");
         }
     }

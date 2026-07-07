@@ -21,4 +21,11 @@ public final class BillingTime {
                 .truncatedTo(ChronoUnit.HOURS)
                 .format(DATE_HOUR);
     }
+
+    public static java.time.LocalDateTime localDateTimeUtc(long epochMillis) {
+        if (epochMillis <= 0) {
+            epochMillis = System.currentTimeMillis();
+        }
+        return Instant.ofEpochMilli(epochMillis).atZone(ZoneOffset.UTC).toLocalDateTime();
+    }
 }

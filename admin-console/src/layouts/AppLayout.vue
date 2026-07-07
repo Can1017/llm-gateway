@@ -37,6 +37,10 @@ const menuOptions = computed<MenuOption[]>(() => {
 
   if (auth.hasRole(['SUPER_ADMIN', 'TENANT_ADMIN'])) {
     items.push(
+      { label: '用量统计', key: '/usage-stats' },
+      { label: '缓存命中率', key: '/cache-hit-rate' },
+      { label: '计费大盘', key: '/billing-summary' },
+      { label: '请求日志', key: '/request-logs' },
       { label: '内部用户', key: '/users' },
       { label: '部门', key: '/departments' },
       { label: '限流策略', key: '/rate-limit-policies' },

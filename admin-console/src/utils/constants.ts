@@ -73,6 +73,45 @@ export const formatModelList = (models: string[] | null | undefined): string => 
   return models.join(', ')
 }
 
+export const usageGroupByOptions = [
+  { label: '按天', value: 'date' as const },
+  { label: '按小时', value: 'hour' as const },
+  { label: '按模型', value: 'model' as const },
+  { label: '按渠道', value: 'channel' as const },
+  { label: '按 API Key', value: 'api_key' as const },
+  { label: '按用户', value: 'user' as const },
+  { label: '按部门', value: 'department' as const },
+]
+
+export const usageGroupByDimensionTitle: Record<string, string> = {
+  date: '日期',
+  hour: '小时',
+  model: '模型',
+  channel: '渠道',
+  api_key: 'API Key',
+  user: '用户',
+  department: '部门',
+}
+
+export const cacheHitRateGroupByOptions = [
+  { label: '按模型', value: 'model' as const },
+  { label: '按用户', value: 'user' as const },
+  { label: '按部门', value: 'department' as const },
+]
+
+export const cacheHitRateGroupByDimensionTitle: Record<string, string> = {
+  model: '模型',
+  user: '用户',
+  department: '部门',
+}
+
+export const formatTokenCount = (value: number | null | undefined): string => {
+  if (value == null) return '0'
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`
+  return String(value)
+}
+
 export const parseModelList = (text: string): string[] => {
   return text
     .split(/[\n,]/)

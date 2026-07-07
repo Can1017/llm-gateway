@@ -1,7 +1,7 @@
 # 企业内部 MaaS Gateway 最终方案
 
 > 面向企业和组织内部的大模型 API 统一接入、治理、限流、熔断与计费平台。  
-> 本方案基于当前 `PROJECT_DESIGN.md`、`day10-sse.go` MVP 验证结果，以及“企业购买少量上游 Key，向大量员工分发内部专属 Key”的实际场景确定。
+> 本文档是 ArkGateway **Alpha 版本的架构设计与实现说明**：§1–§6 描述目标架构与关键决策；§7 起归纳**当前仓库已落地实现**与生产化待办。历史 MVP 样例见 `ark-gateway/day10-sse.go`。
 
 ---
 
@@ -112,19 +112,19 @@ Authorization: Bearer <gateway-api-key>
 
 对调用方尽量保持 OpenAI SDK 兼容，降低接入成本。
 
-第一阶段支持：
+当前支持：
 
 ```text
 POST /v1/chat/completions
 ```
 
-要求：
+已实现：
 
-- 支持 `stream=true`。
-- 支持非流式请求。
-- 支持模型名映射。
-- 支持 messages 透明透传。
-- 后续支持 Function Calling、Tool Calling、多模态字段透明透传。
+- 支持 `stream=true` 与非流式请求。
+- 支持模型名映射（具名模型 + 能力模型双轨入口）。
+- 支持 messages 等基础字段透明透传。
+
+尚未系统性覆盖：Function Calling、Tool Calling、多模态字段的兼容性测试。
 
 #### 3.1.3 API Key 级限流
 
@@ -160,13 +160,12 @@ POST /v1/chat/completions
 - SSE 首包超时故障转移。
 - 调用失败和降级事件可审计。
 
-当前 MVP 已验证：
+已在 Gateway 实现：
 
-- SSE 逐行转发。
-- `http.Flusher` 实时下发。
-- 首包探测。
-- 百炼首包超时后自动切换 DeepSeek。
-- 切换前不向客户端写响应，客户端无感知。
+- SSE 逐行转发与 `http.Flusher` 实时下发。
+- 首包探测与首包超时 Failover（切换前不向客户端写响应）。
+- 权重路由、Canary 强制路由、熔断状态机与健康探针。
+- Failover 事件与请求审计落库。
 
 #### 3.1.5 异步计费
 
@@ -174,13 +173,11 @@ POST /v1/chat/completions
 
 要求：
 
-- Gateway 在流结束后生成 BillingEvent。
-- BillingEvent 投递 Kafka。
-- Java Billing Engine 消费 Kafka。
-- Billing Engine 第一阶段使用 JDK 内置 `ConcurrentHashMap` + 双缓冲 Swap 做内存聚合，按时间窗口和容量双重触发批量刷新。
-- 批量刷新使用 Redis Lua 原子扣减余额 + MySQL 批量写入账单流水，防止超扣，大幅减少网络 IO 往返。
-- Kafka offset 在批量刷新成功后提交（at-least-once），失败事件进入重试或死信队列。
-- Disruptor 作为第二阶段的升级路径（压测后发现 GC 或吞吐瓶颈时引入）。
+- Gateway 在流结束后生成 BillingEvent 并投递 Kafka。
+- Java Billing Engine 消费 Kafka，使用 `ConcurrentHashMap` + 双缓冲 Swap 做内存聚合，按时间窗口与容量触发批量刷新。
+- 批量刷新通过 Redis Lua 原子扣减余额 + MySQL 批量写入 `billing_ledger` 与 `request_log`；Kafka offset 在 flush 成功后提交（at-least-once）。
+- Gateway SSE 解析 usage 中的 cache hit/miss/write 字段；Billing 按四档单价（含 `V010` 能力模型级定价 fallback）结算。
+- Disruptor 保留为吞吐/GC 瓶颈出现时的可选升级路径，当前未引入。
 
 #### 3.1.6 上游缓存感知计费 (Cache-Aware Billing)
 
@@ -479,7 +476,7 @@ Control Admin 是 MySQL 的主要写入方，并通过 Redis Pub/Sub 通知 Gate
 
 消费 Kafka 中的 `BillingEvent`。Gateway 每处理一次 API 调用即异步投递一条 Kafka 消息，Billing Engine **不应对每个 Event 执行单独的 MySQL/Redis 操作**，而应在内存中做聚合后再批量写入。
 
-**第一阶段：JDK 内置内存聚合（不引入 Disruptor）**
+**实现方式：JDK 内置内存聚合（已实现；Disruptor 为可选升级路径）**
 
 ```text
 ┌──────────────┐     Kafka Topic          ┌─────────────────────────────────┐
@@ -726,8 +723,8 @@ Gateway → Kafka Topic (每条请求一条消息, no partition key)
   │  4. MySQL batch INSERT billing_ledger
   │  5. Kafka commit offset
   │
-  ▼ 第二阶段升级路径
-    压测发现 GC/吞吐瓶颈 → Disruptor RingBuffer + 对象池
+  ▼ 可选升级（当前未采用）
+    若 GC/吞吐成为瓶颈 → Disruptor RingBuffer + 对象池
     聚合逻辑和刷新机制不变，仅替换缓冲中间件
 ```
 
@@ -740,6 +737,7 @@ Gateway → Kafka Topic (每条请求一条消息, no partition key)
 | `BillingEvent` 流 | Go Gateway | Kafka `ark.billing.events` topic |
 | idle 扣费后余额快照 | Billing Engine | 写回 Redis `balance:{entityType}:{entityId}` |
 | 扣费流水持久化 | Billing Engine | 批量 INSERT `billing_ledger` |
+| 请求审计日志 | Billing Engine | 批量 INSERT `request_log`（字段来自 BillingEvent） |
 
 ---
 
@@ -747,19 +745,16 @@ Gateway → Kafka Topic (每条请求一条消息, no partition key)
 
 ### 5.1 核心实体
 
-- `tenants`：企业租户或组织。
-- `departments`：部门，可选。
-- `users`：员工或内部系统账号。
-- `api_keys`：Gateway 分配的内部 Key，包含 `billing_scope` 字段（`TENANT` 或 `USER`），决定扣费时走租户余额池还是用户余额池。
-- `api_key_rate_limits`：Key 级 RPM / TPM / 日额度策略。
-- `balances`：余额快照，支持 `TENANT`、`USER`、`API_KEY`（预留）三种实体类型，以 `(entity_type, entity_id)` 唯一标识一个余额账户。
-- `channels`：上游渠道，如百炼、OpenAI、DeepSeek。
-- `model_mappings`：对外模型名 → 上游渠道 + 上游模型名的路由映射，每个映射绑定一个 `channel_id`。
-- `model_prices`：内部结算单价，以 `(model_name, channel_id)` 唯一标识一个定价实体。同一 gateway 模型名在不同渠道可以设置不同价格（如百炼渠道的 gpt-4 和 DeepSeek 渠道的 gpt-4 内部结算价不同），按 prompt cache miss / cache hit / cache write 三档及 completion 四维定价。
-- `request_logs`：请求审计日志。
-- `failover_events`：熔断降级事件。
-- `billing_events`：计费事件归档。
-- `billing_ledgers`：扣费流水，记录 `prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`、`prompt_cache_write_tokens`、`completion_tokens` 四维 token 用量。
+- `tenants`、`departments`、`users`：租户与组织用户。
+- `api_keys`：Gateway Key；含 `billing_scope`、`model_access_tier`、策略组外键。
+- `api_key_rate_limit`：Key 级限流内联字段（可与策略组叠加/覆盖）。
+- `rate_limit_policy`、`model_access_policy`：可复用策略组模板。
+- `balances`：余额账本（`(entity_type, entity_id)`）；**运行时以 Redis 为准**，Admin 查询/充值同步 Redis。
+- `channels`、`channel_api_key`：上游渠道与加密凭据。
+- `model_mapping`：路由映射；含 `model_type`（`NAMED` / `CAPABILITY`）。
+- `model_price`：四档内部结算单价；`channel_id` 可 NULL（能力模型级定价，`V010`）。
+- `request_logs`、`failover_events`：审计与降级事件。
+- `billing_ledger`：扣费流水（含 cache 分档 token 字段，`V009`）。
 
 ### 5.2 Key 存储原则
 
@@ -786,7 +781,7 @@ config:model:mappings:{modelName}  -> active ModelMapping snapshot JSON
 config:model:price:{modelName}:{channelId} -> ModelPrice snapshot JSON
 ```
 
-熔断状态第一阶段可以只放 Gateway 进程内存；多副本一致性不是第一阶段强需求。后续如需跨节点共享，可将状态摘要写入 Redis。
+熔断状态当前存放在 Gateway 进程内存；多副本间暂不强制共享。如需跨节点一致，可将状态摘要写入 Redis `circuit:channel:{channelId}`。
 
 ### 5.4 内部结算与财务级定价策略 (Internal Transfer Pricing)
 
@@ -863,7 +858,7 @@ SSE 转发时，主 goroutine 只负责读上游、写下游、记录轻量统�
 
 流式和非流式的 failover 循环完全共用同一套 `failoverLoop`——路由重选、排除已失败渠道、8 次尝试上限、熔断回调——仅"单次上游调用"的实现不同（`streamOnce` vs `syncOnce`）。
 
-### 6.5 中途断流不作为第一阶段无感续写目标
+### 6.5 中途断流不作为 Alpha 无感续写目标
 
 文档中提到中途断流后从断点续写，但这在真实 LLM SSE 中风险很高：
 
@@ -872,942 +867,162 @@ SSE 转发时，主 goroutine 只负责读上游、写下游、记录轻量统�
 - 新上游可能生成不同后续内容。
 - Function Calling / Tool Calling 中途切换可能破坏协议一致性。
 
-因此最终方案建议：
+因此 Alpha 版本约定：
 
-- 第一阶段只保证“首包前无感 Failover”。
+- 只保证「首包前无感 Failover」。
 - 中途断流记录错误并关闭流。
-- 后续再研究是否支持特殊模型或特殊协议下的续写。
+- 不支持中途断点续写（特殊协议续传留作生产化研究项）。
 
 ---
 
-## 7. 15 Day 开发计划
+## 7. 当前实现状态（Alpha）
 
-目标：15 天内完成一个可演示、可压测、架构边界清晰的企业 MaaS Gateway Alpha 版本。  
-范围聚焦：Go Gateway 数据面 + Java Admin 基础控制面 + Java Billing Engine 最小闭环。
+Alpha 版本已完成：**Go Gateway 数据面 + Java Control Admin + Java Billing Engine + Vue Admin Console**，控制面 / 数据面 / 计费面边界与 §4 设计一致。
 
-### Day 1：工程初始化与边界确认 (已完成)
-
-交付：
-
-- 创建多模块仓库结构。
-- 确定服务边界：gateway、admin、billing。
-- Docker Compose 包含 MySQL、Redis、Kafka。
-- 明确 OpenAI 兼容接口范围。
-
-验收：
-
-- 所有服务可本地启动。
-- README 写明本地开发启动流程。
-
-### Day 2：数据库基础模型
-
-交付：
-
-- MySQL DDL：tenant、user、admin_user、api_key、channel、model_mapping、rate_limit、balance。
-- 初始化测试数据。
-
-验收：
-
-- 一键初始化数据库。
-- 能创建租户、API Key、渠道测试数据。
-
-### Day 3：Java Control Admin 基础 CRUD
-
-交付：
-
-- 租户 CRUD。
-- API Key 创建与禁用。
-- API Key 明文只返回一次。
-- 数据库存储 key hash。
-
-验收：
-
-- 可通过 REST API 创建租户和 Gateway Key。
-- 禁用 Key 后 Gateway 应能拒绝请求。
-
-### Day 4：Go Gateway OpenAI 兼容入口
-
-交付：
-
-- `POST /v1/chat/completions`。
-- 支持 `stream=true`。
-- 解析 `Authorization: Bearer`。
-- 请求体透明透传基础字段。
-
-验收：
-
-- OpenAI SDK 或 curl 可通过 Gateway 调用。
-- 未携带 Key 返回 401。
-
-### Day 5：ApiKey 鉴权缓存
-
-交付：
-
-- Gateway 本地 `sync.Map` 缓存 ApiKeyContext。
-- 缓存 miss 回源 Redis / MySQL。
-- Key 禁用后可通过缓存失效生效。
-
-验收：
-
-- 正常 Key 放行。
-- 禁用 Key 拒绝。
-- 热路径命中缓存时不访问数据库。
-
-### Day 6：Redis RPM 限流
-
-交付：
-
-- Redis Lua Token Bucket。
-- 每 Key 独立 RPM。
-- 超限返回 429。
-- 返回 Retry-After。
-
-验收：
-
-- 单 Key 并发压测时 RPM 生效。
-- 多 Key 之间互不影响。
-
-### Day 7：TPM 与日额度预占
-
-交付：
-
-- 输入 token 粗估。
-- TPM 预占。
-- 日请求数和日 token 数限制。
-- 余额预检查。
-
-验收：
-
-- token 额度不足时不访问上游。
-- Redis 原子脚本防止并发超用。
-
-### Day 8：SSE 转发核心
-
-交付：
-
-- 按 SSE 行读取。
-- `http.Flusher` 实时写回。
-- 下游断开时取消上游请求。
-- 记录 TTFB 和总耗时。
-
-验收：
-
-- curl `-N` 可实时看到 chunk。
-- 客户端断开后上游连接被关闭。
-
-### Day 9：首包探测与主备 Failover
-
-交付：
-
-- 首包超时配置。
-- 主源超时后切换备用源。
-- 切换前不向客户端写响应。
-- `failover_events` 落库。
-
-验收：
-
-- 人为降低超时时间可触发降级。
-- 客户端仍收到正常 SSE。
-- 数据库记录降级事件。
-
-### Day 10：熔断状态机
-
-交付：
-
-- 每渠道 `CLOSED / OPEN / HALF_OPEN`。
-- 失败窗口统计。
-- OPEN 状态跳过渠道。
-- HALF_OPEN 放行探测请求。
-
-验收：
-
-- 主源连续失败后进入 OPEN。
-- 新请求直接走备用。
-- 冷却期后可恢复。
-
-### Day 11：健康探针与 ChannelRouter
-
-交付：
-
-- 每渠道后台健康探针。
-- 连续成功恢复状态。
-- 权重路由。
-- Canary Header 强制路由。
-
-验收：
-
-- 探针不阻塞热路径。
-- 权重分布符合预期。
-- OPEN 渠道不会被选中。
-
-### Day 12：Kafka BillingEvent
-
-交付：
-
-- Gateway 流结束后生成 BillingEvent。
-- Kafka Producer。
-- 失败重试或本地降级日志。
-- 事件包含 token、渠道、Key、租户、trace_id。
-
-验收：
-
-- 每次成功调用产生一条 Kafka 事件。
-- Gateway 不因 Kafka 短暂不可用而阻塞 chunk 转发。
-
-### Day 13：Java Billing Engine 最小闭环
-
-交付：
-
-- Kafka Consumer。
-- 基于 ConcurrentHashMap 的内存聚合（双缓冲 Swap + 批量刷新）。
-- 事件解析。
-- Redis Lua 余额扣减。
-- MySQL billing ledger 写入。
-
-验收：
-
-- 调用完成后余额被扣减。
-- 账单流水可查询。
-- 重复事件具备幂等保护。
-
-### Day 14：配置热推送
-
-交付：
-
-- Admin 修改 Key / 限流 / 渠道配置后写 MySQL。
-- Redis Pub/Sub 广播配置变更。
-- Gateway 收到后清理本地缓存。
-
-验收：
-
-- 禁用 Key 无需重启 Gateway 即生效。
-- 调整限流策略无需重启 Gateway 即生效。
-- 调整渠道权重后新请求按新配置路由。
-
-### Day 15：联调、压测与交付
-
-交付：
-
-- 完整链路联调。
-- SSE 并发压测。
-- Redis 限流压测。
-- Failover 演示脚本。
-- 计费闭环演示脚本。
-- 最终 README 和架构图。
-
-验收：
-
-- Gateway 支持基础并发 SSE。
-- 限流、余额、计费、熔断、故障转移均可演示。
-- 团队明确下一阶段生产化任务。
-
----
-
-## 8. 15 Day 后的生产化待办
-
-Alpha 版本完成后，不建议马上进入生产。还需要继续补齐：
-
-- 上游 Key 加密存储和密钥轮换。
-- 更完整的 OpenAI 协议兼容。
-- Function Calling / Tool Calling 透传测试。
-- 多模态请求体透传。
-- Prometheus 指标。
-- Grafana Dashboard。
-- Kafka DLQ。
-- Billing 幂等与补偿任务。
-- 管理后台权限模型。
-- K8s 部署。
-- 压测报告。
-- 安全审计。
-- SSE 压测阶梯 ramp-up（`sse-loadtest`）与有效 Gateway pprof 基线归档。
-
----
-
-## 9. 当前 MVP 的价值与后续处理
-
-当前 `day10-sse.go` 不应直接演化为正式代码主干，但它非常有价值。
-
-它已经验证了：
-
-- Go 标准库实现 SSE 代理是可行的。
-- `http.Flusher` 可满足实时转发。
-- 首包探测可以在写客户端响应前完成。
-- 主源首包超时后可以无感切换备用源。
-- API Key 粒度 quota 可以通过 Redis 实现。
-- 请求审计和 failover 事件可以落 MySQL。
-
-正式项目开始后，建议将它拆解为以下模块：
+### 7.1 仓库结构
 
 ```text
-gateway/
-  internal/auth
-  internal/ratelimit
-  internal/router
-  internal/circuitbreaker
-  internal/proxy/sse
-  internal/billing
-  internal/config
-  internal/observability
+gateway/          Go 数据面（SSE 代理、鉴权、限流、路由、熔断、Kafka 投递）
+admin/            Java 控制面（租户/Key/渠道/策略/定价/配置热推送）
+billing/          Java 计费面（Kafka 消费、内存聚合、Redis Lua 扣费、流水落库）
+admin-console/    Vue 管理前端（JWT 登录、CRUD、Lookup 下拉组件）
+docker/           Compose + Flyway 风格 SQL 迁移（V002–V010）
+ark-gateway/      方案文档与 day10-sse.go 历史样例
 ```
 
-`day10-sse.go` 保留为实验样例和回归测试参考，不再继续无限堆功能。
+### 7.2 Go Gateway 数据面
+
+| 能力 | 实现位置 | 说明 |
+|------|----------|------|
+| OpenAI 入口 | `gateway/internal/openai/handler.go` | `POST /v1/chat/completions`；流式/非流式 |
+| API Key 鉴权 | `gateway/internal/auth/` | 本地 `sync.Map` + Redis `auth:apikey:{hash}` 回源 |
+| RPM/TPM/日额度 | `gateway/internal/ratelimit/` | Redis Lua 两阶段 TPM（`check_and_deduct.lua` / `reconcile_tpm.lua`） |
+| 余额预检 | `gateway/internal/balance/` | 读 Redis `balance:{entityType}:{entityId}` |
+| 渠道路由 | `gateway/internal/router/` | 权重、Canary、`model_type` 分支、一致性哈希环 |
+| 模型权限 | `gateway/internal/router/model_access.go` | `model_access_tier` + allowed/denied 模型 |
+| 哈希键/哈希环 | `gateway/internal/router/hashkey.go`, `hashring.go` | Header 优先 + Body system/tools 回退；FNV-1a 环 |
+| 熔断 | `gateway/internal/circuitbreaker/` | CLOSED/OPEN/HAL_OPEN；进程内状态 |
+| SSE 代理 | `gateway/internal/proxy/sse/` | 行级转发、首包 Failover、usage 解析、异步 BillingEvent |
+| 计费投递 | `gateway/internal/billing/` | Kafka Producer；不阻塞 flush 路径 |
+| 配置热更新 | `gateway/internal/config/` | Redis Pub/Sub `config:bump` → 清本地缓存 |
+| pprof | `gateway/internal/profiling/` | `GATEWAY_PPROF_ADDR` 独立端口 |
+| 压测工具 | `gateway/cmd/perftest`, `sse-loadtest`, `pprof-capture` | mock 微基准 + 真实 SSE 压测 + profile 采集 |
+
+**热路径顺序（已实现）：** Auth → RateLimit → BalancePrecheck → Router/Canary → CircuitBreaker → SSE Proxy → Async BillingEvent
+
+### 7.3 Java Control Admin
+
+REST 控制器覆盖：租户、部门、用户、Admin 用户、Gateway Key、渠道、渠道 Key、模型映射、模型定价、限流策略、模型访问策略、能力模型、租户/用户余额、**Lookup 下拉**（`/api/lookups/*`）。
+
+关键实现：
+
+- `ApiKeyAuthCacheService`：策略组展开 → 写入 Redis `auth:apikey:{hash}`；Key/策略变更后 bump `config:version` 并 Pub/Sub。
+- `BalanceServiceImpl`：**余额查询与充值以 Redis 为准**；MySQL 为账本事实源。
+- `CapabilityModelServiceImpl`：能力模型 CRUD、哈希环分布可视化数据。
+- `LookupService`：租户/渠道/用户/部门/策略/Key 选项列表，供 Admin Console 下拉选择。
+
+### 7.4 Java Billing Engine
+
+| 模块 | 路径 | 说明 |
+|------|------|------|
+| Kafka 消费 | `billing/.../kafka/BillingEventConsumer.java` | 消费 `ark.billing.events` |
+| 内存聚合 | `billing/.../aggregate/BillingAggregator.java` | ConcurrentHashMap + 双缓冲 Swap |
+| 刷新调度 | `BillingFlushScheduler`, `BillingFlushService` | 时间/容量触发 batch flush |
+| 定价 | `CostCalculator`, `ModelPriceCache` | 四档单价；`(model, channelId)` 优先，**channelId 为空时模型级 fallback（V010）** |
+| Redis 扣费 | `BatchBalanceDeductor` + `batch_deduct.lua` | 幂等键防重扣 |
+| 请求审计 | `RequestLogBuffer`, `RequestLogWriter` | 与 ledger flush 同周期批量 INSERT `request_log` |
+| 流水 | `BillingLedgerWriter` | 批量 INSERT `billing_ledger`（含 cache 分档 token） |
+
+### 7.5 Admin Console（Vue）
+
+已实现页面：租户、租户详情（Key 创建/列表/充值）、用户、部门、渠道、渠道 Key、模型映射、模型定价、限流策略、模型访问策略、能力模型、Admin 用户。
+
+Lookup 组件（避免手填 ID）：`TenantSelect`、`ChannelSelect`、`UserSelect`、`DepartmentSelect`、`ApiKeySelect`（`admin-console/src/components/lookup/`）。
+
+### 7.6 数据库迁移摘要
+
+| 迁移 | 内容 |
+|------|------|
+| V002 | 用户级余额 `billing_scope` |
+| V003 | 渠道上游 Key 加密存储 |
+| V004 | 模型定价 cache 分档字段 |
+| V005 | 定价 `(model_name, channel_id)` 粒度 |
+| V006 | 策略组表 + `api_key` 外键 |
+| V007 | `model_type`、`model_access_tier`、能力模型种子 |
+| V008 | `model_access_tier` 长度扩展 |
+| V009 | `billing_ledger` cache token 列 |
+| V010 | `model_price.channel_id` 可 NULL（能力模型级定价） |
 
 ---
 
-## Phase 1.5：权限系统重构指南：从扁平 Key 模型到策略组抽象
+## 8. 策略组抽象（已实现）
 
-### 1. 旧权限模型的不足
+早期扁平 Key 模型将限流与模型权限内联在 `api_key` 上，运维难以批量变更。已通过 **策略与凭据解耦** 落地（迁移 `V006`）。
 
-#### 1.1 架构层面的根本缺陷：策略与凭据的强耦合
+### 8.1 设计原则
 
-当前 `api_keys` 表承载了四种不同职责，违反了单一职责原则：
+- 策略是独立实体（`rate_limit_policy`、`model_access_policy`），Key 通过外键引用。
+- **展开发生在 Admin 冷路径**：`ApiKeyAuthCacheService` 将策略组字段合并进 Redis `ApiKeyContext` JSON。
+- **Gateway 热路径不感知策略组**：仍读内联 `rate_limit_policy` / `allowed_models` 字段。
+- Key 级内联字段可覆盖策略组中对应 NULL 项；策略组被禁用时回退 Key 内联值。
 
-```text
-api_keys 表当前承担的职责：
-├── 认证凭据（key_hash / key_prefix）                    ← 合理
-├── 授权主体（user_id / tenant_id / billing_scope）     ← 合理
-├── 限流配置容器（rpm_limit / tpm_limit / daily_tok_limit）← 不合理
-└── 模型权限容器（allowed_models）                       ← 不合理
-```
+### 8.2 生效优先级
 
-在 IAM 领域，认证（你是谁）和授权（你能做什么、做多少）理应是两个正交维度。当前的扁平模型将它们硬编码在同一行数据中，导致以下问题逐一暴露。
+**限流：** 策略组模板 → Key 内联覆盖（非 NULL 字段优先）。
 
-#### 1.2 具体运维痛点
+**模型访问：** 策略组 `allowed_models` → 减去 `denied_models` → 策略组为 NULL 时回退 Key 内联 `allowed_models`。
 
-**痛点一：配置漂移（Configuration Drift）**
+### 8.3 策略变更传播
 
-管理员对「研发三部全体成员」设置日 token 上限为 200 万。在当前模型下，这需要通过以下方式之一实现：
-
-```sql
--- 方案 A：逐 Key 更新
-UPDATE api_keys SET daily_tok_limit = 2000000 WHERE department_id = 3;
-
--- 方案 B：通过 allowed_models 字段限制
-UPDATE api_keys SET allowed_models = '["qwen-*","deepseek-chat"]' WHERE department_id = 3;
-```
-
-问题不在于 SQL 本身，而在于：
-
-- 如果 Admin 更新中途崩溃，一部分 Key 用了新策略，一部分还在旧缓存——没有任何原子性保证。
-- 新增员工创建 Key 时，管理员必须手动记住研发三部的策略参数，逐字段填入。
-- 半年后，研发三部内部存在三个不同版本的策略（因为不同时间段加入的员工 Key 配置不同），没有人能说清楚当前生效的到底是什么。
-
-**痛点二：缺乏批量变更能力**
-
-场景：平台新增接入了一个上游模型（如 `claude-4-sonnet`），管理员希望「当前租户下所有 Key 自动获得该模型的访问权限」。
-
-在当前模型下，`allowed_models` 是内联 JSON 字段，无法用一条 SQL 完成条件式追加（需要读取 → 解析 JSON → 追加 → 写回）。这通常是管理员手动逐个 Key 编辑，或者在 Admin 后台代码中写一个批量更新脚本——后者本身就是「这个模型错了」的信号。
-
-**痛点三：限流统计维度错位**
-
-当前 RateLimiter 为每个 Key 创建独立的 Redis 桶：
-
-```text
-rate:apikey:{apiKeyId}:rpm  →  Key 567 的 RPM 桶
-rate:apikey:{apiKeyId}:tpm  →  Key 567 的 TPM 桶
-```
-
-这意味着一个部门 50 个 Key，就是 50 套独立的限流器。部门总 QPS 是 50 个独立值的和，但平台没有任何机制可以设置「部门总 RPM 不能超过 10000」——因为部门级别的限流桶根本不存在。
-
-**痛点四：策略-凭据生命周期不一致**
-
-一个 Key 被禁用（`status=DISABLED`）或吊销时，它携带的策略配置也随之「湮灭」。如果这个 Key 是某部门唯一一个配置了「允许访问 gpt-4-vision」的 Key，管理员在重建 Key 时会丢失这个策略历史——因为策略没有独立于 Key 的存在。
-
-### 2. 新权限模型的设计思路与整体框架
-
-#### 2.1 核心原则：策略与凭据解耦，展开在冷路径
-
-```text
-┌──────────────────────────────────────────────────────────────┐
-│                       设计原则                                │
-│                                                              │
-│  1. 策略是独立实体，有自己的 CRUD 生命周期                     │
-│  2. Key 通过外键引用策略组，而非内联策略字段                    │
-│  3. 策略组 → 内联字段的「展开」发生在 Admin 写 Redis 缓存时      │
-│  4. Gateway 热路径完全不感知策略组的存在                       │
-│  5. 策略组变更时，受影响 Key 通过 config version bump 懒刷新    │
-└──────────────────────────────────────────────────────────────┘
-```
-
-这意味着：
-
-- RateLimiter 依然看到 `ApiKeyContext.RateLimitPolicy` 内联字段（`rpm_limit`、`tpm_limit` 等），不感知策略组。
-- AuthFilter 依然从 `sync.Map` 拿 `ApiKeyContext`，结构完全不变。
-- 唯一的改动发生在 Admin → Redis 这条冷路径上。
-
-#### 2.2 数据模型变更
-
-**新增策略模板表**
-
-```sql
--- 限流策略模板
-CREATE TABLE rate_limit_policies (
-  id               BIGINT PRIMARY KEY AUTO_INCREMENT,
-  tenant_id        BIGINT NOT NULL,
-  name             VARCHAR(128) NOT NULL COMMENT '策略名称，如「研发部默认」「生产Bot高吞吐」',
-  rpm_limit        INT          COMMENT 'NULL = 不限',
-  tpm_limit        INT          COMMENT 'NULL = 不限',
-  daily_req_limit  INT          COMMENT 'NULL = 不限',
-  daily_tok_limit  INT          COMMENT 'NULL = 不限',
-  concurrent_limit INT DEFAULT 0 COMMENT '0 = 不限',
-  is_enabled       TINYINT(1) DEFAULT 1,
-  created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at       DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  UNIQUE KEY uk_tenant_name (tenant_id, name)
-) COMMENT '限流策略模板，可被多个 API Key 引用';
-
--- 模型访问策略模板
-CREATE TABLE model_access_policies (
-  id               BIGINT PRIMARY KEY AUTO_INCREMENT,
-  tenant_id        BIGINT NOT NULL,
-  name             VARCHAR(128) NOT NULL COMMENT '策略名称',
-  allowed_models   JSON NOT NULL COMMENT '["gpt-4","deepseek-*"]，["*"]表示全部模型',
-  denied_models    JSON          COMMENT '["gpt-4-vision-preview"]，deny 优先级高于 allow',
-  is_enabled       TINYINT(1) DEFAULT 1,
-  created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at       DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  UNIQUE KEY uk_tenant_name (tenant_id, name)
-) COMMENT '模型访问策略模板，可被多个 API Key 引用';
-```
-
-**`api_keys` 表变更**
-
-```sql
-ALTER TABLE api_keys
-  ADD COLUMN rate_limit_policy_id   BIGINT NULL
-    COMMENT 'FK → rate_limit_policies.id，NULL 时回退到 Key 自身的内联限流字段',
-  ADD COLUMN model_access_policy_id BIGINT NULL
-    COMMENT 'FK → model_access_policies.id，NULL 时回退到 Key 自身的 allowed_models 字段';
-
--- 需要保留旧的内联字段作为回退选项（向后兼容）
--- 已有的 rpm_limit / tpm_limit / daily_tok_limit / allowed_models 列不删除
-```
-
-**关键约束：**
-
-- `rate_limit_policy_id` 和 `model_access_policy_id` 均为 NULLABLE。
-- 为 NULL 时，Gateway 使用 Key 自身的内联字段（完全向后兼容已创建的 Key）。
-- 非 NULL 时，Admin 在构建 Redis 缓存时将策略组字段「展开」到 `ApiKeyContext` 的对应内联字段中。
-- 如果策略组本身被禁用（`is_enabled=0`），Admin 展开时回退到 Key 的内联字段，避免因管理员误禁用策略组导致大面积拒绝服务。
-
-#### 2.3 策略展开机制（Admin 侧）
-
-这是整个重构的核心逻辑，位于 Java Admin 的 `ApiKeyAuthCacheService` 中：
-
-```java
-// 构建 ApiKeyContext JSON 时的策略展开逻辑
-public ApiKeyContext buildApiKeyContext(ApiKeyEntity key) {
-    // 1. 解析限流策略
-    RateLimitPolicy rateLimit = resolveRateLimit(key);
-
-    // 2. 解析模型访问策略
-    List<String> allowedModels = resolveAllowedModels(key);
-
-    // 3. 组装 ApiKeyContext（Gateway 看到的就是这个结构）
-    return ApiKeyContext.builder()
-        .apiKeyId(key.getId())
-        .tenantId(key.getTenantId())
-        .userId(key.getUserId())
-        .billingScope(key.getBillingScope())
-        .rateLimitPolicy(rateLimit)   // ← 已展开为内联字段
-        .allowedModels(allowedModels) // ← 已展开为内联字段
-        .build();
-}
-
-private RateLimitPolicy resolveRateLimit(ApiKeyEntity key) {
-    if (key.getRateLimitPolicyId() != null) {
-        RateLimitPolicyEntity template = rateLimitPolicyRepo
-            .findByIdAndIsEnabledTrue(key.getRateLimitPolicyId());
-        if (template != null) {
-            // 策略组有效 → 用策略组的值
-            return RateLimitPolicy.from(template);
-        }
-        // 策略组被禁用 → 回退
-        log.warn("Rate limit policy {} disabled, fallback to inline",
-            key.getRateLimitPolicyId());
-    }
-    // NULL 或策略组失效 → 使用 Key 自身的内联字段
-    return RateLimitPolicy.from(key);
-}
-```
-
-**展开时机：**
-
-- Key 创建/更新时：Admin 写入 MySQL 后，立即展开并 `SET Redis`。
-- 策略组变更时：Admin 更新策略组 → 查询所有引用该策略组的 `api_key_id` → 逐条重新展开 → `SET Redis` → bump `config:version`。
-
-#### 2.4 策略组变更的缓存失效流程
-
-Admin 操作：修改「研发部默认」策略的日 token 上限
-
-```text
-1. BEGIN TX
-2. UPDATE rate_limit_policies
-     SET daily_tok_limit = 10000000
-     WHERE tenant_id = 1 AND name = '研发部默认'
-3. SELECT api_key_id FROM api_keys
-     WHERE rate_limit_policy_id = (
-       SELECT id FROM rate_limit_policies
-       WHERE tenant_id = 1 AND name = '研发部默认'
-     )
-4. COMMIT
-
-5. FOR EACH api_key_id:
-     buildApiKeyContext(key) → 展开新策略值
-     redis.set("auth:apikey:{hash}", newJson)
-
-6. redis.incr("config:version")
-7. redis.publish("config:bump", "version=" + newVersion)
-```
-
-#### 2.5 权限解析优先级（策略继承链）
-
-**限流参数生效优先级（越往下越高）：**
-
-```text
-rate_limit_policies 模板（如果 Key 引用了策略组）
-└── api_keys 内联字段覆盖（如果策略组中某字段为 NULL，取 Key 的内联值）
-```
-
-**模型访问权限生效优先级：**
-
-```text
-model_access_policies.allowed_models（策略组允许列表）
-├── model_access_policies.denied_models（策略组拒绝列表，优先于允许）
-└── api_keys.allowed_models（如果策略组为 NULL，回退到此）
-```
-
-如果需要在未来引入部门级策略（Department → Application → Key 三层继承），`policy_assignments` 表已在之前讨论中预留了设计，但 Phase 1 的策略组改造不需要到这个粒度。
-
-#### 2.6 向后兼容性保证
-
-**旧 Key**（`rate_limit_policy_id = NULL`，`model_access_policy_id = NULL`）：
-
-- Admin 展开时走回退逻辑，使用 `api_keys` 自身的 `rpm_limit` / `allowed_models`
-- Gateway 看到的 `ApiKeyContext` JSON 结构与改造前完全一致
-- 零行为变化
-
-**新 Key**（引用了策略组）：
-
-- Admin 展开后，`ApiKeyContext` JSON 中 `rpm_limit` 来自策略组
-- Gateway 的 RateLimiter 和 AuthFilter 感知不到字段来源变化
-- 热路径代码一行不变
-
-### 3. 新权限模型下的典型使用场景
-
-#### 场景一：为一整个部门创建统一的限流和模型策略
-
-**操作：**
-
-Admin 创建策略组：
-
-```http
-POST /admin/rate-limit-policies
-```
-
-```json
-{
-  "tenantId": 1,
-  "name": "研发三部默认限流",
-  "rpmLimit": 100,
-  "tpmLimit": 500000,
-  "dailyTokLimit": 10000000
-}
-```
-
-```http
-POST /admin/model-access-policies
-```
-
-```json
-{
-  "tenantId": 1,
-  "name": "研发三部模型池",
-  "allowedModels": ["qwen-*", "deepseek-chat", "deepseek-reasoner"],
-  "deniedModels": ["gpt-4-vision-preview"]
-}
-```
-
-创建 Key 时引用策略组：
-
-```http
-POST /admin/api-keys
-```
-
-```json
-{
-  "tenantId": 1,
-  "userId": 42,
-  "rateLimitPolicyId": 15,
-  "modelAccessPolicyId": 8
-}
-```
-
-**效果：** 该 Key 自动获得 100 RPM / 500K TPM 的限流配置，且只能访问 `qwen-*`、`deepseek-chat`、`deepseek-reasoner`。如果新员工加入研发三部，创建 Key 时只需引用同样的两个策略组 ID，无需手动记住参数。
-
-#### 场景二：批量调整部门全员的限额
-
-**操作：**
-
-```http
-PUT /admin/rate-limit-policies/15
-```
-
-```json
-{
-  "rpmLimit": 200,
-  "tpmLimit": 1000000,
-  "dailyTokLimit": 20000000
-}
-```
-
-**效果：** 研发三部所有引用该策略组的 Key（假设 50 个）在 `config:version` bump 后，通过 Redis Pub/Sub 机制自动拉取到新限额。不需要逐 Key 更新，不需要重启 Gateway，不需要担心部分 Key 被遗漏。
-
-#### 场景三：为高吞吐的生产 Bot 创建独立策略
-
-**操作：** 创建一个与默认策略不同的高吞吐策略，只分配给特定的机器 Key：
-
-```http
-POST /admin/rate-limit-policies
-```
-
-```json
-{
-  "tenantId": 1,
-  "name": "智能客服Bot高吞吐",
-  "rpmLimit": 500,
-  "tpmLimit": 2000000,
-  "concurrentLimit": 20
-}
-```
-
-创建生产 Bot 的 Key：
-
-```http
-POST /admin/api-keys
-```
-
-```json
-{
-  "tenantId": 1,
-  "userId": 0,
-  "rateLimitPolicyId": 16,
-  "modelAccessPolicyId": 8,
-  "billingScope": "APPLICATION"
-}
-```
-
-**效果：** 限流策略和模型访问策略可以独立组合——同一个模型池可以被低吞吐的人 Key 和高吞吐的机器 Key 共同引用，但使用不同的限流参数。
-
-#### 场景四：Key 级覆盖策略组中的特定字段
-
-**操作：** 研发三部某资深工程师需要比默认更高的 RPM：
-
-```http
-POST /admin/api-keys
-```
-
-```json
-{
-  "tenantId": 1,
-  "userId": 99,
-  "rateLimitPolicyId": 15,
-  "rpmLimit": 300,
-  "modelAccessPolicyId": 8
-}
-```
-
-**展开逻辑：**
-
-- 策略组 RPM = 100 → Key 内联 RPM = 300 → 最终生效 RPM = 300
-- 策略组 TPM = 500K → Key 内联 TPM = NULL → 最终生效 TPM = 500K
-
-**设计原则：** Key 级内联字段优先级高于策略组模板。这允许管理员在保持批量管理能力的同时，对个别 Key 微调。
-
-#### 场景五：为租户全局开放新模型
-
-**操作：** 平台新接入了 `claude-4-sonnet`，希望研发三部全员可用：
-
-```http
-PUT /admin/model-access-policies/8
-```
-
-```json
-{
-  "allowedModels": [
-    "qwen-*",
-    "deepseek-chat",
-    "deepseek-reasoner",
-    "claude-4-sonnet"
-  ]
-}
-```
-
-**效果：** 所有引用「研发三部模型池」策略组的 Key 在配置热更新后自动获得新模型访问权限，无需逐 Key 修改 `allowed_models`。
+Admin 更新策略组 → 查询引用该策略的所有 Key → 逐条重建 Redis 缓存 → `INCR config:version` → Pub/Sub 通知 Gateway 失效本地缓存。
 
 ---
 
-## Phase 2：双轨制模型路由与自适应一致性哈希
+## 9. 双轨模型路由与一致性哈希（已实现）
 
-> Phase 1（§7）完成后，Gateway 的鉴权、限流、路由、熔断、Failover 流水线已可支持单模型路由。  
-> Phase 2 的目标是将平台从"1:1 模型转发"升级为 **具名模型 + 能力模型双轨入口**，并引入 **自适应一致性哈希路由** 以最大化上游 Prompt Caching 红利。
+将平台从 1:1 模型转发升级为 **具名模型（NAMED）+ 能力模型（CAPABILITY）** 双轨入口，能力模型侧用 **一致性哈希** 提升上游 Prompt Caching 命中率（迁移 `V007`）。
 
----
+### 9.1 双轨入口
 
-### 1. 设计动机与场景分析
+| 类型 | 调用方式 | 路由行为 | Key 要求 |
+|------|----------|----------|----------|
+| NAMED | 显式物理模型名 | 权重/主备 Failover（现有逻辑） | `model_access_tier = NAMED_AND_CAPABILITY` |
+| CAPABILITY | 能力标签（如 `text-budget`） | 一致性哈希选渠道；熔断时顺时针步进 | 默认 `CAPABILITY_ONLY` 即可 |
 
-在真实的企业 MaaS 落地中，上层应用和 Agent 对大模型的需求呈现两极分化：
+Handler 校验：`model_type` 与请求模型不匹配 → 404；具名模型 + 非特权 tier → 403。
 
-| 维度 | 高端推理 | 低端/批量任务 |
-|---|---|---|
-| **使用方** | Planner、核心推理、A/B 实验 | 分类、摘要、改写、标签、知识向量化、IDE 辅助 |
-| **模型指定方式** | 显式指定物理模型名（如 `qwen-2.5-72b-instruct`） | 面向能力标签（如 `"coding-standard"`、`"text-budget"`） |
-| **路由策略** | 固定映射，不做自动切换 | 平台自主决策流量分配、渠道切换、供应商替换 |
-| **缓存亲和性** | 低（Debug 面板每次不同 prompt） | **极高**（Agent 的 system prompt + tools schema 固定且体积庞大） |
-| **对故障的容忍度** | 低（需指定模型处理复杂推理） | 高（任何同类模型都可替代） |
+### 9.2 哈希键与哈希环
 
-传统 Gateway 对这两种场景的模式都是 1:1 转发——模型名匹配 → 查映射 → 转发。这有两个问题：
+- **策略 A（优先）：** `X-Agent-Id` + `X-Session-Id` → `SHA256(tenantId:agentId:sessionId)`
+- **策略 B（回退）：** Body 轻量扫描 `system` content + `tools` JSON（各截断 4096 字节）→ SHA256
+- **哈希环：** 每渠道 150 vnodes，FNV-1a，本地 `ConsistentHashRing`（配置变更后重建缓存）
 
-1. **无法赋能平台运营**：架构组无法在用户无感知的情况下做 FinOps（将高价闭源模型替换为自建集群）
-2. **破坏上游 Prompt Caching**：轮询或随机路由导致相同 Agent 的请求散落到不同上游节点，缓存命中率极低
+Failover：能力模型在 `hashRing.NextHealthy` 顺时针步进；具名模型仍走 `failoverLoop` + Router 重选。
 
----
+### 9.3 关键设计决策
 
-### 2. 双轨模型入口设计
+1. **能力模型用一致性哈希而非加权随机** — 避免 Agent 请求散落导致上游 KV Cache 失效。
+2. **哈希键含 Agent/Session 或 system prompt** — 避免同 Key 多 Agent 互相驱逐缓存。
+3. **哈希环本地构建** — 从 Redis 读同一渠道列表，O(log N) 内存查找，无 per-request Redis。
+4. **计费 model_name** — 能力模型仍记虚拟标签；定价按 `(capabilityLabel, channelId)` 或模型级 fallback（V010）。
 
-#### 2.1 具名模型入口 (Named Models)
-
-**行为**：下游调用者显式指定物理模型名称（如 `"qwen-2.5-72b-instruct"`）。Gateway 执行凭证重写 → 透明转发 → 审计。如渠道不可用，Failover 时仍在映射表中查找下一候选渠道。
-
-**适用**：特权 Key 的开发调试、Agent Planner、平台 Benchmark。
-
-**开放限制**：仅对 Admin 授权的特权 API Key 开放。
-
-#### 2.2 能力模型入口 (Capability Abstractions)
-
-**行为**：下游调用者面向能力标签发起请求（如 `"coding-standard"`）。Gateway 的 Router 从一组物理渠道中按自适应一致性哈希选择最优节点，具体路由坍缩对调用方完全黑箱。
-
-**适用**：分类、摘要、改写、标签提取、知识向量化、常规多轮 Chatbot。
-
-**核心价值**：赋予平台运营方绝对的流量调配权与 FinOps 空间。可在用户零感知的前提下将底层渠道从高价闭源全量切替为高性价比的自建/开源集群。
-
-#### 2.3 数据模型变更
-
-**`model_mapping` 表增加 `model_type` 字段：**
-
-```sql
-ALTER TABLE `model_mapping`
-  ADD COLUMN `model_type` VARCHAR(16) NOT NULL DEFAULT 'NAMED'
-    COMMENT 'NAMED (explicit model) or CAPABILITY (virtual capability label)'
-    AFTER `gateway_model_name`;
-```
-
-- `NAMED`：`gateway_model_name` 是一个具体的物理模型名，映射到 1-2 个上游渠道（主备）
-- `CAPABILITY`：`gateway_model_name` 是一个能力标签，映射到多个上游渠道（>2），Router 用一致性哈希选择目标
-
-**`api_key` 表增加 `model_access_tier` 字段：**
-
-```sql
-ALTER TABLE `api_key`
-  ADD COLUMN `model_access_tier` VARCHAR(16) NOT NULL DEFAULT 'CAPABILITY_ONLY'
-    COMMENT 'NAMED_AND_CAPABILITY (privileged), CAPABILITY_ONLY (standard)'
-    AFTER `allowed_models`;
-```
-
-Handler 在解析请求后校验：如果请求的 model 是具名模型且 Key 的 tier 是 `CAPABILITY_ONLY`，直接返回 403。
-
----
-
-### 3. 自适应一致性哈希路由
-
-#### 3.1 问题陈述
-
-在能力模型模式下，一个虚拟标签（如 `"text-budget"`）背后对应 N 个物理渠道。若采用传统加权随机路由，同一个 Agent 的连续请求会随机散落到不同上游节点，**上游 GPU 显存级的 Prompt Caching 完全失效**——每次请求都要重新计算 system prompt 和 tools schema 的 KV cache。
-
-#### 3.2 哈希键提取策略
-
-Gateway 在 Filter 链中，**在路由选择之前**，以零拷贝原则从请求上下文中提取 Hash Key。采用双轨组合策略：
-
-**策略 A — 多维复合租户键（优先）**：
-
-检测 HTTP 头部是否包含多智能体上下文标识（如 `X-Agent-Id`、`X-Session-Id`）。若存在，直接拼接：
-
-```
-hashKey = SHA256(tenantId + ":" + agentId + ":" + sessionId)
-```
-
-这确保同一租户内同一 Agent 会话的所有请求锚定在同一物理节点。
-
-**策略 B — 静态前缀固化法（回退）**：
-
-若 HTTP 头部无 Agent 上下文，则从请求 Body 中提取 `system` 消息的 `content` 字段和 `tools` 定义的 JSON 字符串，拼接后计算哈希：
-
-```
-hashKey = SHA256(truncate(systemPrompt, 4096) + ":" + truncate(toolsJSON, 4096))
-```
-
-Agent 的 system prompt 和 tools schema 极其固定且体积庞大（通常 2-8KB），将其作为哈希输入天然实现了相同 Agent 请求的聚合。`truncate` 截断确保哈希计算的 CPU 开销恒定（不随 body 大小线性增长）。
-
-**性能约束**：Body 中提取 system prompt 不能做完整 JSON 解析。使用轻量级字符串扫描——从 `"role":"system"` 开始定位 `"content"` 字段，最多读取 4096 字节即停止。
-
-#### 3.3 哈希环路由算法
-
-```text
-┌─────────────────────────────────────────────────┐
-│            Consistent Hash Ring                   │
-│                                                   │
-│   hash(channel-1, vnode-0) ──► ●                  │
-│   hash(channel-1, vnode-1) ──► ●                  │
-│   hash(channel-1, vnode-2) ──► ●                  │
-│                              ...                  │
-│   hash(channel-2, vnode-0) ──► ●                  │
-│                              ...                  │
-│                                                   │
-│   hash(key) = H ───────────► clockwise(H) → node  │
-└─────────────────────────────────────────────────┘
-```
-
-**参数**：
-
-- 每个物理渠道在环上映射 150 个虚拟节点（vnodes），平衡分布
-- 哈希函数：FNV-1a（比 SHA-256 快 100 倍，分布均匀性对路由足够）
-- 环使用 Sorted Map（`[]ringNode` + `sort.Search`）实现 O(log N) 查找
-
-**路由流程**：
-
-```
-1. 计算 hashKey = extractHashKey(request)
-2. 计算 hashPoint = fnv1a(hashKey)
-3. 环上顺时针查找 >= hashPoint 的第一个虚拟节点
-4. 解析虚拟节点 → 物理 channelId
-5. 检查 channelId 是否熔断(OPEN) 或 在排除列表中
-6. 可用 → 选择该渠道
-7. 不可用 → 顺时针步进到下一个虚拟节点（自动完成 failover，无需重算哈希）
-```
-
-**顺时针步进的关键价值**：当哈希环上指向的渠道发生 429/504 触发熔断时，Gateway 不需要重算 Hash Key，而是顺着环的方向找到下一个健康的虚拟节点。这保证了：（1）大多数相同 Agent 的请求仍然落在同一个渠道（缓存红利最大化）；（2）仅故障渠道的流量被自动迁移到环上最近的相邻渠道（最小扰动）。
-
-#### 3.4 哈希环的本地化构建
-
-Phase 2 中，每个 Gateway 进程独立构建哈希环——从 Redis 读取 `config:model:mappings:{capabilityName}` 后，按启用的渠道列表本地构建 `ConsistentHashRing`。**不需要跨 Gateway 节点的一致性**——同一 (tenant + agent + session) 组合的请求经过同一哈希函数会映射到同一渠道，无论被哪个 Gateway 进程处理。
-
----
-
-### 4. Phase 2 实现计划
-
-#### Phase 2.1：数据模型升级（Day 1-2）
-
-```
-□ V006 迁移：model_mapping 增加 model_type 字段
-□ V007 迁移：api_key 增加 model_access_tier 字段
-□ Admin: ModelMapping DTO/Entity 扩展 model_type
-□ Admin: ApiKey DTO/Entity 扩展 model_access_tier
-□ Admin: ApiKeyAuthCacheService 将 model_access_tier 写入 Redis ApiKeyContext
-□ 种子数据更新：增加 CAPABILITY 类型的 model_mapping 示例
-```
-
-#### Phase 2.2：Gateway 权限校验 + 模型类型识别（Day 3-4）
-
-```
-□ auth/ApiKeyContext 增加 ModelAccessTier 字段
-□ Handler: 解析请求后，判断 model 是 NAMED 还是 CAPABILITY：
-  - 具名模型：从 model_mapping 查出映射，model_type=NAMED 才允许
-  - 能力标签：从 model_mapping 查出映射，model_type=CAPABILITY
-  - model_type 不匹配：返回 404 + "model_not_found"
-□ Handler: model_type=NAMED 且 Key 的 model_access_tier != NAMED_AND_CAPABILITY → 403
-□ Gateway: ApiKeyContext JSON 反序列化增加 model_access_tier 字段
-```
-
-#### Phase 2.3：哈希键提取（Day 5-6）
-
-```
-□ 新增: gateway/internal/router/hashkey.go
-  - func ExtractHashKey(r *http.Request, body []byte) string
-  - 策略 A: 检测 X-Agent-Id + X-Session-Id header
-  - 策略 B: 从 body []byte 中零拷贝扫描 system prompt + tools
-  - 扫描实现: bytes.Index 定位 "system" → 向前找 "content" → 读最多 4096 字节
-□ 新增: gateway/internal/router/hashkey_test.go
-  - 基于真实 OpenAI/Anthropic body 样本的测试
-  - 验证相同 Agent 不同消息内容产生相同 hashKey
-  - 验证不同 Agent 产生不同 hashKey
-```
-
-#### Phase 2.4：一致性哈希环（Day 7-9）
-
-```
-□ 新增: gateway/internal/router/hashring.go
-  - 实现 ConsistentHashRing struct
-  - Add(channelID, weight, vnodeCount) 
-  - Get(hashKey) → channelID（顺时针查找）
-  - 内部使用 sort.Search + []ringNode
-  - FNV-1a 哈希实现
-□ 新增: gateway/internal/router/hashring_test.go
-  - 测试节点分布均匀性
-  - 测试单节点故障后流量迁移比例
-  - 测试相同 key 始终命中同一节点
-□ 集成到 Router.Route():
-  - 如果 model_type=CAPABILITY → 构建哈希环 → 查环选渠道
-  - Router.cache 缓存哈希环（同 model 的环不变）
-  - 如果 model_type=NAMED → 走现有加权路由逻辑（不变）
-□ Router.Route() 返回结果增加 ModelType 字段供 Proxy 判断
-```
-
-#### Phase 2.5：顺时针步进 Failover（Day 10-11）
-
-```
-□ HashRing 增加 NextHealthy(startNode, excludedSet, isHealthy) 方法
-  - 从 startNode 顺时针遍历环
-  - 跳过熔断的渠道和已失败的渠道
-  - 遍历一圈未找到健康节点 → 返回错误
-□ failoverLoop 中的 resolveRoute:
-  - 能力模型：每次 failover 时调用 NextHealthy +1 步进
-  - 具名模型：保持现有加权排序 + 逐个 try 逻辑不变
-□ 测试：mock 渠道 0 熔断后，哈希环上相邻渠道 1 接收到原属于渠道 0 的流量
-```
-
-#### Phase 2.6：Admin 能力模型管理（Day 12-13）
-
-```
-□ Admin: 能力模型 CRUD View
-  - 创建 Capability 时，关联多个 NAMED 渠道映射
-  - 可视化哈希环的渠道分布
-  - 调整各个渠道在能力模型中的权重
-□ Admin: ApiKey 管理增加 model_access_tier 字段
-  - 创建/编辑 Key 时可选 NAMED_AND_CAPABILITY 或 CAPABILITY_ONLY
-□ Admin: API Key 列表增加 tier 筛选
-```
-
-#### Phase 2.7：联调与压测（Day 14-16）
-
-```
-□ 端到端测试：CAPABILITY 模型 → 哈希路由 → 相同请求锚定到同一渠道
-□ 压力测试：200 并发 CAPABILITY 请求 → 渠道分布符合权重比例
-□ Failover 测试：mock 主渠道熔断 → 顺时针步进到相邻渠道
-□ 缓存效果验证：连续 100 次相同 Agent 请求 → 99% 命中同一渠道
-□ 性能基准：hash key 提取 + 哈希环查找 P99 < 50μs
-□ 真实上游 SSE 压测：sse-loadtest + pprof-capture（见下文基准）
-```
-
-##### 压测工具链（Gateway 仓库）
+### 9.4 压测工具链
 
 | 工具 | 路径 | 用途 |
 |------|------|------|
-| 离线 mock 压测 | `gateway/cmd/perftest` | mock upstream；SSE 并发探测、Failover、路由分布、哈希环微基准 |
-| 真实 SSE 压测 | `gateway/cmd/sse-loadtest` | 对运行中 Gateway 发起真实 `POST /v1/chat/completions` 流式请求 |
-| pprof 采集 | `gateway/cmd/pprof-capture` | 压测期间采集 CPU / heap / allocs / goroutine |
-| pprof 服务 | 环境变量 `GATEWAY_PPROF_ADDR` | 独立端口暴露 `/debug/pprof/`（默认关闭；推荐 `127.0.0.1:6061`，避开 6060 被 cpolar 等占用） |
+| 离线 mock 压测 | `gateway/cmd/perftest` | SSE 并发、Failover、路由分布、哈希微基准 |
+| 真实 SSE 压测 | `gateway/cmd/sse-loadtest` | 对运行中 Gateway 发起流式请求 |
+| pprof 采集 | `gateway/cmd/pprof-capture` | 压测期间采集 CPU / heap / goroutine |
+| pprof 服务 | `GATEWAY_PPROF_ADDR` | 推荐 `127.0.0.1:6061`（避开 6060 被其他进程占用） |
 
 **推荐流程：**
 
 ```powershell
-# 终端 1：Gateway（务必绑定 profiling 端口，且确认未被其他进程占用）
 $env:GATEWAY_PPROF_ADDR="127.0.0.1:6061"
 go run ./cmd/gateway
 
-# 校验 pprof 指向 Gateway（cmdline 应含 gateway.exe，而非 cpolar/iris）
-curl http://127.0.0.1:6061/debug/pprof/cmdline
+curl http://127.0.0.1:6061/debug/pprof/cmdline   # 应含 gateway.exe
 
-# 终端 2：压测 + 采集
 $env:GATEWAY_API_KEY="sk-..."
 go run ./cmd/pprof-capture `
   -pprof http://127.0.0.1:6061 `
@@ -1816,145 +1031,288 @@ go run ./cmd/pprof-capture `
   -body-file ./cmd/sse-loadtest/example_request.json `
   -out ./profiles
 
-# 分析（Windows 若 8081 被系统保留，改用 18081）
 go tool pprof -top ./profiles/cpu.prof
 go tool pprof -http=:18081 ./profiles/cpu.prof
 ```
 
-##### Alpha 压测基准（2026-07-07，Windows 开发机，真实上游）
+### 9.5 压测基准（2026-07-07，Windows 开发机，真实上游）
 
-请求体：`chat-premium` 流式、`max_tokens=2048`（见 `gateway/cmd/sse-loadtest/example_request.json`）。
+请求体：`chat-premium` 流式、`max_tokens=2048`（`gateway/cmd/sse-loadtest/example_request.json`）。
 
-| 场景 | 并发 | 地址 | 成功率 | TTFB p50 | 整流 p50 | 墙钟 | 说明 |
-|------|------|------|--------|----------|----------|------|------|
-| 真实上游长回答 | 20 | `localhost:8080` | 100% | 607ms | 17.0s | ~29s | 平均 ~79KB / 273 chunks |
-| 瞬时 burst 失败 | 280 | `localhost:8080`（IPv6 `[::1]`） | 88.9% | — | — | ~1.8s | 31 个 TCP `connection refused`（建连阶段） |
-| 真实上游 | 300 | `127.0.0.1:8080` | 100% | 647ms | 12.6s | ~28.4s | 首次 300 并发通过（无 pprof 有效样本） |
-| **真实上游 + pprof** | **300** | **`127.0.0.1:8080`** | **100%** | **325ms** | **10.4s** | **~20.7s** | **平均 ~275KB / 949 chunks；有效 `gateway.exe` profile** |
-| mock 微基准 | — | 进程内 | — | — | — | — | hash key + 哈希环 avg < 50µs（`cmd/perftest -scenario=routing`） |
+| 场景 | 并发 | 地址 | 成功率 | TTFB p50 | 整流 p50 | 说明 |
+|------|------|------|--------|----------|----------|------|
+| 真实上游长回答 | 20 | `localhost:8080` | 100% | 607ms | 17.0s | IPv6 建连风险 |
+| 瞬时 burst | 280 | `localhost:8080` | 88.9% | — | — | 31× TCP refused（IPv6 `[::1]`） |
+| 真实上游 | 300 | `127.0.0.1:8080` | 100% | 647ms | 12.6s | 首次 300 并发通过 |
+| **真实上游 + pprof** | **300** | **`127.0.0.1:8080`** | **100%** | **325ms** | **10.4s** | **有效 `gateway.exe` profile** |
+| mock 微基准 | — | 进程内 | — | — | — | hash key + 环 avg < 50µs |
 
-**结论（数据面）：**
+**结论：**
 
-1. **Gateway 在 300 路并发真实 SSE 下可稳定转发**（`127.0.0.1`、100% 成功）；热路径未观察到 HTTP 5xx 或断流。
-2. **TTFB p50 ~325–650ms、整流 p50 ~10–13s 主要由上游 LLM 与网络 I/O 决定**；同一并发下 TTFB 波动来自上游排队/渠道差异，非 Gateway 本地计算瓶颈。
-3. **Windows 压测注意点**：
-   - 客户端目标地址用 **`127.0.0.1`**，避免 `localhost` → IPv6 瞬时建连队列溢出；
-   - 瞬时零 ramp-up 存在 **listen backlog 上限**（实测约 270–280）；生产化应增加 `-ramp` 阶梯加压。
-4. **吞吐（req/s）仅作参考**：`并发数 / 最慢流完成时间`；300 并发下约 10–14 req/s，不能代表 Gateway QPS 上限。
+1. Gateway 在 **300 路并发真实 SSE** 下可稳定转发（`127.0.0.1`、100% 成功）。
+2. TTFB/整流延迟主要由 **上游 LLM 与网络 I/O** 决定，非 Gateway 本地计算瓶颈。
+3. Windows 压测应使用 **`127.0.0.1`**；瞬时零 ramp-up 会触发 listen backlog 上限（约 270–280）。
+4. CPU 热点在 `sse.forwardRemainingLines` + Flush + 系统调用；鉴权 Redis 占比极低；Billing 异步不在 flush 路径。
 
-##### pprof 分析结论（2026-07-07，`GATEWAY_PPROF_ADDR=127.0.0.1:6061`，300 并发 + 30s CPU）
+**Heap 观察：** bufio 占 inuse 主体；burst 下 Redis `dialConn` 较多——生产化可调连接池。
 
-**采集有效性：** `cpu.prof` 显示 `File: gateway.exe`，30s 内 **Total samples = 19.01s（63.37% CPU）**，确认采到 Gateway 进程。6060 端口若被 cpolar 占用会得到空 CPU / 错误 heap（已踩坑，改用 6061）。
+**pprof 注意：** 6060 若被 cpolar 占用会得到空 profile；goroutine 快照需在压测进行中采集。
 
-**CPU 热点（cum 占比，符合 SSE 代理预期）：**
+### 9.6 压测与联调待补项
 
-| 栈 / 函数 | cum | 解读 |
-|-----------|-----|------|
-| `openai.(*Handler).ChatCompletions` | ~85% | 请求入口，含鉴权后进入 SSE 代理 |
-| `sse.(*Proxy).failoverLoop` / `streamOnce` | ~83% | 上游连接 + 流式转发主路径 |
-| `sse.forwardRemainingLines` | ~82% | 行级 SSE 读取循环（设计内热点） |
-| `sse.writeSSELine` + `http.response.Flush` | ~79% | 每行 flush 写回客户端（符合 Alpha「逐 chunk flush」 invariant） |
-| `runtime.cgocall` / `syscall.WSASend` | ~85% flat | **Windows 网络 I/O 系统调用**，CPU 大量阻塞在写 socket，属 I/O 型负载 |
-| `auth.AuthenticateGatewayKey` + Redis `Get` | ~0.1s 级 | 鉴权仅在流开始前，**不在热路径占比中** |
-| `runtime.gcDrain` | ~6% | 300 并发下有一定 GC 压力，可接受 |
-
-**结论：** Gateway 热路径 CPU 时间花在 **「读上游 SSE → 写客户端 → Flush」** 上，与 `PROJECT_FINAL_PLAN` 的 SSE 设计一致；**未发现 MySQL 同步、Billing 同步写库占 CPU**（Billing 异步 goroutine 未进入 top）。
-
-**Heap 快照（压测结束后 ~39MB inuse）：**
-
-| 来源 | 占比 | 解读 |
-|------|------|------|
-| `bufio.NewReaderSize` / `NewWriterSize` | ~54% | 每条 SSE 连接的上/下游 bufio（300 并发 × 双 bufio，预期内） |
-| Redis `ConnPool.dialConn` | ~46% cum |  burst 鉴权/限流/余额预检触发 **大量 Redis 连接分配**；生产化可优化连接池 `PoolSize` / 复用 |
-| `sse.streamOnce` | ~5% cum | 单连接代理对象 |
-| Kafka `segmentio/kafka-go` | ~3% | Billing 异步 producer 背景连接，不在 SSE flush 路径 |
-
-**Goroutine 快照说明：** 采集时仅 **17 个 goroutine**，因 `pprof-capture` 在 **压测结束（~21s）后才拉 heap/goroutine**，300 条 SSE 连接已关闭。要看压测高峰 goroutine 数，应在压测进行中手动执行：
-
-```powershell
-curl -o goroutine_peak.prof http://127.0.0.1:6061/debug/pprof/goroutine
-```
-
-##### pprof 采集注意事项
-
-| 现象 | 原因 | 处理 |
-|------|------|------|
-| `cpu.prof` 显示 `Total samples = 0` | pprof 端口不是 Gateway | `curl .../debug/pprof/cmdline` 确认 `gateway.exe` |
-| `heap`/`goroutine` 出现 `cpolar`、`iris` | **6060 被其他进程占用** | 改用 `127.0.0.1:6061` 或释放端口 |
-| `goroutine.prof` 仅 ~17 个 | 快照在压测**结束后**采集 | 压测进行中手动 curl goroutine |
-| `go tool pprof -http=:8081` bind 失败 | Windows 保留端口 | 改用 `-http=:18081` 或 `-top` |
-
-**后续优化方向（非 Alpha 阻塞）：**
-
-- Redis 连接池参数调优，降低 burst 下 `dialConn` 堆占用；
-- 生产环境 pprof 绑定 `127.0.0.1` + 非默认端口，禁止公网暴露；
-- `sse-loadtest` 增加 `-ramp` 阶梯加压，区分「瞬时 backlog 上限」与「稳定并发容量」；
-- 可选：压测期间定时拉 goroutine，合并进 `pprof-capture`。
-
-##### Phase 2.7 验收状态（截至 2026-07-07）
-
-- [x] mock Failover / 路由分布 / 哈希微基准（`cmd/perftest`）
-- [x] 真实上游 SSE 并发 300（`sse-loadtest`，`127.0.0.1`）
-- [x] pprof 工具链接入（`GATEWAY_PPROF_ADDR` + `pprof-capture`）
-- [x] 有效 Gateway CPU/heap profile 归档（`6061` + `gateway.exe`，见 `profiles/`）
-- [ ] 压测高峰期 goroutine 快照（需采集中手动 curl 或增强 capture）
-- [ ] 阶梯 ramp-up 压测报告（生产化待办）
-- [ ] Redis 限流压测与 Billing 闭环压测（与 Billing Engine 联调项）
-
-
-### 5. 关键设计决策
-
-#### 5.1 为什么能力模型用一致性哈希，而不是加权随机？
-
-加权随机在 Prompt Caching 场景中**彻底破坏上游缓存**。一个 Agent 的 system prompt 和 tools schema 通常在 2-8KB，对应的 KV Cache 在上游 GPU 显存中。如果连续请求随机散落到 4 个不同渠道，缓存命中率→0%。一致性哈希以相同 Agent → 相同渠道的确定性路由，将缓存命中率推向接近 100%。
-
-#### 5.2 为什么哈希键用 Header + Body 双重策略，而不是仅用 API Key？
-
-仅用 API Key 做哈希键的问题：一个 API Key 可能被多个 Agent 共享（如同一部门的不同 Agent 应用）。不同 Agent 的 system prompt 完全不同，使用同一物理节点的上游缓存会互相驱逐。将 Agent ID + session 或 system prompt 纳入哈希键，确保 Agent 级别的缓存亲和性。
-
-#### 5.3 为什么不用 Redis 存储哈希环，而是本地构建？
-
-Gateway 进程数通常很少（2-4 个），每个进程独立构建完全一致的内存哈希环——因为都是从同一 Redis key 读取相同的渠道列表。本地构建避免了每次请求都访问 Redis 的开销，哈希环查找是纯内存 O(log N)。渠道配置变更时，本地缓存失效后重建即可。
-
-#### 5.4 顺时针步进 Failover 与传统 Failover Loop 的关系
-
-顺时针步进是**能力模型专属的 Failover 策略**，与传统的 failoverLoop 不冲突：
-
-- 具名模型：UseInitialRoute → streamOnce/syncOnce → fail → resolveRoute 回源 Router 重选（现有逻辑不变）
-- 能力模型：hashRing.Get(hashKey) → streamOnce/syncOnce → fail → hashRing.NextHealthy(currentNode) → 顺时针步进
-
-两者的 exclude 列表和 circuit 回调逻辑完全复用。
-
-#### 5.5 能力模型的计费
-
-能力模型的 `billing_event` 中 `model_name` 仍然是 gateway 侧的虚拟能力标签（如 `"text-budget"`），`model_price` 需要新增 (capabilityLabel, channelId) 维度。这样运营方可以精确知道某个能力标签在某个渠道上的单位成本，用 FinOps 数据指导渠道替换决策。
+- [ ] 压测高峰期 goroutine 快照（压测进行中 curl goroutine）
+- [ ] `sse-loadtest` 阶梯 ramp-up 报告
+- [ ] Billing 全链路压测（Kafka + 聚合 + Redis 扣费闭环）
 
 ---
 
-### 6. 文件清单
+## Phase 3：可观测性平台（用量统计 · 请求日志 · 计费大盘 · BI Agent 数据源）
+
+> 背景：Phase 1 + Phase 2 的 Gateway、Admin、Billing 三服务已完成核心闭环，但管理员无法在 Admin 控制台查看任何运行时数据——所有用量统计、成本归集、缓存命中率分析、请求日志、failover 事件都沉淀在 MySQL 中但无查询接口。
+
+### 1. 数据源盘点（已就绪，无需新增采集）
+
+| 表 | 当前状态 | 可查询维度 |
+|---|---|---|
+| `billing_ledger` | Billing Engine 批量写入，AGGREGATE 型小时级聚合 | 按 tenant/api_key/model/channel/date_hour 的费用、token 用量、缓存命中率、请求次数 |
+| `request_log` | **Billing Engine** 消费 Kafka BillingEvent 后批量写入（**严禁 Go Gateway 直写**） | 按 tenant/api_key/model/channel/status 的 TTFB、duration、tokens、HTTP status |
+| `failover_event` | Gateway failoverLoop 写入 | 按 channel/trigger_reason 的故障切换次数、成功率、耗时 |
+| `billing_event` | Billing Engine 归档 | 事件级幂等记录，用于对账排查 |
+| `balance` | Admin 充值/扣费维护 | 当前余额快照 |
+
+**关键优势**：Gateway 已在 BillingEvent 中携带请求审计字段并投递 Kafka；Billing Engine 批量写入 `billing_ledger` 与 `request_log`。Phase 3 Admin 侧只需把已有 MySQL 数据暴露为查询 API。
+
+### 2. Admin 查询 API 设计（控制面板数据源）
+
+#### 2.1 用量统计 `/api/stats/*`
+
+**按维度的 token 消耗与费用汇总**，直接查询 `billing_ledger` 聚合数据。
 
 ```
-新增:
-  gateway/internal/router/hashkey.go
-  gateway/internal/router/hashkey_test.go
-  gateway/internal/router/hashring.go
-  gateway/internal/router/hashring_test.go
-  docker/mysql/migrations/V006__model_type_column.sql
-  docker/mysql/migrations/V007__model_access_tier.sql
-  admin/src/main/java/com/arkgateway/admin/gateway/CapabilityCacheService.java
+GET /api/stats/tenants/{tenantId}/usage
+      ?start=2026-07-01&end=2026-07-07&group_by={api_key,user,department,model,channel,date}
+  → [
+      { "dimension_key": "deepseek-chat",    "totalTokens": 8920000,  "costCny": 89.20,  "requests": 4500 },
+      { "dimension_key": "text-budget",      "totalTokens": 4500000,  "costCny": 4.50,   "requests": 12000 }
+    ]
+```
 
-修改:
-  gateway/internal/auth/apikey_context.go  (增加 ModelAccessTier)
-  gateway/internal/router/router.go        (增加 modelType 判断 + 哈希路由分支)
-  gateway/internal/proxy/sse/failover_loop.go (能力模型 Failover 增强)
-  gateway/internal/openai/handler.go        (model_type 校验 + tier 校验)
-  admin/*                                  (ModelMapping/ApiKey DTO/Entity 扩展)
-  admin/gateway/ApiKeyAuthCacheService.java (Redis 缓存增加 tier 字段)
+- `group_by=user`：`billing_ledger.api_key_id → api_key.user_id → user.display_name`
+- `group_by=department`：继续 `user.department_id → department.name`
+- `group_by=model`：直接聚合 `model_name`（能力标签或具名模型名）
+- `group_by=channel`：直接聚合 `channel_id`→channel.name
+- `group_by=date`：按天汇总（多天时默认行为；`group_by=hour` 则按 `date_hour`）
+
+**实现技术**：MyBatis Mapper 写聚合 SQL（`GROUP BY dimension, SUM(total_tokens), SUM(cost_units)`），在 Admin 内存层 JOIN `api_key`、`user`、`department` 补上显示名称。这是最简便的实现——不需要上 OLAP。
+
+#### 2.2 缓存命中率分析 `/api/stats/*/cache-hit-rate`
+
+```
+GET /api/stats/tenants/{tenantId}/cache-hit-rate
+      ?start=2026-07-01&end=2026-07-07&group_by={model,user,department}
+  → [
+      { "model": "coding-standard", "cacheHitPct": 72.3, "totalPromptTokens": 5000000, "cacheHitTokens": 3615000 },
+      { "model": "text-budget",     "cacheHitPct": 8.1,  "totalPromptTokens": 12000000, "cacheHitTokens": 972000 }
+    ]
+```
+
+**计算公式**：
+```
+cacheHitPct = prompt_cache_hit_tokens / (prompt_cache_hit + prompt_cache_miss + prompt_cache_write) × 100%
+```
+
+缓存命中率是企业 Prompt 工程的 KPI——命中率低的部门和模型可定向优化 prompt（长 system prompt + 固定 tools schema）。
+
+#### 2.3 请求日志查询 `/api/request-logs`
+
+```
+GET /api/request-logs
+      ?tenant_id=1&api_key_id=5&model=gpt-4&status=200
+      &start=2026-07-01T00:00:00&end=2026-07-07T23:59:59
+      &page=1&page_size=20
+  → PageResult<RequestLogResponse>
+
+GET /api/request-logs/{trace_id}
+  → 单条请求完整详情（含 TTFB、duration、failover 标志）
+```
+
+**字段对照**：
+
+| `request_log` 列 | 返回字段 | 说明 |
+|---|---|---|
+| `trace_id` | traceId | Gateway 生成的 UUID |
+| `api_key_id` + JOIN | apiKeyId, apiKeyPrefix | 脱敏 |
+| `model_name` | modelName |  |
+| `channel_id` + JOIN | channelId, channelName |  |
+| `upstream_provider` | provider | bailian/openai/deepseek |
+| `stream` | streaming | true/false |
+| `failover` | failover | 是否触发故障转移 |
+| `prompt_tokens`, `completion_tokens`, `total_tokens` | tokens |  |
+| `http_status` | httpStatus | |
+| `error_code` | errorCode | |
+| `ttfb_ms` | ttfbMs | |
+| `duration_ms` | durationMs | |
+| `created_at` | createdAt | |
+
+**时间字段索引**：`request_log` 现有 `idx_request_log_tenant_created`、`idx_request_log_api_key_created` 等，查询效率已有保障。
+
+#### 2.4 故障转移事件 `/api/failover-events`
+
+```
+GET /api/failover-events
+      ?primary_channel_id=1&trigger_reason=first_chunk_timeout
+      &start=2026-07-01&end=2026-07-07&page=1&page_size=20
+  → PageResult<FailoverEventResponse>
+
+GET /api/failover-events/summary
+      ?start=2026-07-01&end=2026-07-07
+  → [
+      { "channelId": 1, "channelName": "百炼主渠道", "failoverCount": 23, "successRate": 0.91, "avgFailoverTtfbMs": 850 },
+      { "channelId": 2, "channelName": "DeepSeek备用", "failoverCount": 2, "successRate": 1.0, "avgFailoverTtfbMs": 620 }
+    ]
+```
+
+#### 2.5 计费大盘 `/api/billing/summary`
+
+一条 `GET` 返回管理后台首页所需的核心指标：
+
+```
+GET /api/billing/summary?tenant_id=1&start=2026-07-01&end=2026-07-07
+  → {
+      "totalCostCny": 1247.53,
+      "totalTokens": 89200000,
+      "totalRequests": 14503,
+      "activeKeys": 87,
+      "topModels": [
+        {"modelName": "gpt-4",      "costCny": 782.30, "sharePct": 62.7},
+        {"modelName": "deepseek-chat", "costCny": 465.23, "sharePct": 37.3}
+      ],
+      "topUsers": [
+        {"userId": 42, "displayName": "赵六", "costCny": 415.20, "sharePct": 33.3},
+        ...
+      ],
+      "dailyCostTrend": [
+        {"date": "2026-07-01", "costCny": 178.22, "tokens": 12700000},
+        ...
+      ]
+    }
+```
+
+#### 2.6 权限控制
+
+| 接口 | SUPER_ADMIN | TENANT_ADMIN |
+|---|---|---|
+| `GET /api/stats/*` | 查任意租户 | 仅限自身租户 |
+| `GET /api/request-logs` | 查任意租户 | 仅限自身租户 |
+| `GET /api/failover-events` | 全部 | ❌ 403 |
+| `GET /api/billing/summary` | 查任意租户 | 仅限自身租户 |
+
+### 3. 实现计划（6 天）
+
+#### Day 1-2：Admin 查询 API
+
+```
+□ 新增: controller/StatsController (5 个 GET 端点)
+□ 新增: controller/RequestLogController (list + detail)
+□ 新增: controller/FailoverEventController (list + summary)
+□ 新增: controller/BillingSummaryController (GET summary)
+□ 新增: service/StatsService + impl（SQL 聚合查询）
+□ 新增: service/RequestLogService + impl
+□ 新增: service/FailoverEventService + impl
+□ 新增: service/BillingSummaryService + impl
+□ 新增: dto/stats/* (UsageResponse, CacheHitRateResponse)
+□ 新增: dto/requestlog/RequestLogResponse
+□ 新增: dto/failover/FailoverEventResponse, FailoverSummaryResponse
+□ 新增: dto/billing/BillingSummaryResponse
+□ 新增: mapper 中自定义聚合 SQL（MyBatis XML 或注解 SQL）
+```
+
+#### Day 3-4：缓存命中率专项
+
+```
+□ 新增: CacheHitRateService + impl
+  - 按 model/user/department 计算 cacheHitPct
+  - SQL: SELECT model_name, SUM(prompt_cache_hit_tokens) / SUM(total_prompt_tokens)
+□ 新增: controller/CacheHitRateController
+  - GET /api/stats/{tenantId}/cache-hit-rate?group_by=model
+□ Admin DTO 扩展: UsageResponse 增加 cacheHitRate 字段
+```
+
+#### Day 5：BI Agent Tool 层对接
+
+```
+□ Admin MCP Server（独立轻量服务，Go/Node.js）
+  - 包装上述 REST API 为 MCP Tools
+  - 与 AGENT_INTEGRATION_PLAN.md §2 的 Tool 设计对齐:
+    • query_cost_breakdown
+    • query_usage_trend
+    • query_budget_status
+    • detect_anomalies（基于 failover_event + request_log 统计）
+```
+
+#### Day 6：集成测试
+
+```
+□ Admin API 集成测试：mock billing_ledger 数据 → 验证聚合结果
+□ BI Agent 对话测试：自然语言查询 → MCP Tool 调用 → 返回正确数据
+□ 权限测试：TENANT_ADMIN 不能跨租户查 stats
+```
+
+### 4. 关键设计决策
+
+**为什么不用 OLAP（ClickHouse/Doris）？**
+
+当前数据量在 Phase 1 远达不到 OLAP 的阈值——`billing_ledger` 每天几千行聚合记录，`request_log` 每天几万行。MySQL 的复合索引 + 小时级分区对 Phase 3 的查询完全够用。OLAP 和 Grafana 是生产化待办（已经列在 §10）。
+
+**为什么不动 Gateway——全在 Admin 侧？**
+
+Gateway 只负责在 BillingEvent 中携带审计字段并投递 Kafka，**不在热路径上写 MySQL，也不做聚合查询**。Phase 3 的查询 API 全在 Admin 侧——纯 MySQL SQL 查询，不影响 Gateway 的 SSE 吞吐。
+
+**为什么缓存命中率是单独的 API 而不是 embedding 到通用 stats 中？**
+
+缓存命中率需要 `prompt_cache_hit/miss/write` 三列的特殊聚合，与通用 `SUM(total_tokens) + SUM(cost_units)` 的逻辑不同。分开处理比 mix 在一个通用接口中更清晰。Billing Engine 已经在 `billing_ledger` 中单独记录了这些列，查询端无需额外计算。
+
+### 5. 与现有系统的衔接
+
+| Phase 3 组件 | 数据来源 | 说明 |
+|---|---|---|
+| StatsController | `billing_ledger` 聚合 | Admin 直接查 MySQL，Billing 已写入 |
+| RequestLogController | `request_log` 表 | Billing Engine 从 Kafka BillingEvent 批量写入 |
+| FailoverEventController | `failover_event` 表 | Gateway failoverLoop 已写入 |
+| CacheHitRateService | `billing_ledger.prompt_cache_hit/miss/write_tokens` | Billing 已写入四维 token |
+| BillingSummaryService | `billing_ledger` + `request_log` + `api_keys` | 跨表关联聚合 |
+| BI Agent MCP Server | Admin REST API → MCP Tools | AGENT_INTEGRATION_PLAN.md §2 定义的 Tool 集 |
+
+---
+
+## 10. 生产化待办
+
+Alpha 可演示、可压测，**不建议直接上生产**。待补齐项：
+
+- 上游 Key 加密存储轮换与 KMS 集成加固。
+- OpenAI 协议完整兼容（Function Calling / Tool Calling / 多模态）与回归套件。
+- Prometheus 指标 + Grafana Dashboard。
+- Kafka DLQ 与 Billing 补偿/对账任务。
+- 管理后台细粒度 RBAC（当前 SUPER_ADMIN / TENANT_ADMIN）。
+- K8s 部署清单与健康检查。
+- 安全审计与渗透测试。
+- Redis 连接池调优（降低 burst `dialConn`）。
+- SSE 阶梯 ramp-up 压测与 goroutine 峰值归档。
+
+---
+
+## 11. 历史参考：day10-sse.go
+
+`ark-gateway/day10-sse.go` 是早期 MVP 实验样例，已验证 SSE 代理、首包 Failover、Redis quota 等可行性。**正式实现已迁入 `gateway/` 各 internal 包**，样例仅作回归参考，不再扩展功能。
+
+```text
+gateway/internal/auth | ratelimit | router | circuitbreaker
+gateway/internal/proxy/sse | billing | config | observability
 ```
 
 ---
 
-## 10. 最终结论
+## 12. 最终结论
 
 本项目的核心价值不是“再做一个 OpenAI 代理”，而是为企业内部提供一个可治理、可审计、可计费、可高可用的大模型统一入口。
 
@@ -1962,9 +1320,9 @@ Gateway 进程数通常很少（2-4 个），每个进程独立构建完全一�
 
 - **Go Gateway 做高性能数据面**：SSE、限流、熔断、路由、事件投递。
 - **Java Admin 做控制面**：租户、Key、渠道、策略、余额、配置热推送。
-- **Java Billing 做计费面**：Kafka、ConcurrentHashMap 内存聚合（Phase 2 评估 Disruptor）、Redis Lua、账单流水。
+- **Java Billing 做计费面**：Kafka、ConcurrentHashMap 双缓冲聚合、Redis Lua、四档 cache-aware 账单流水。
 - **Redis 做热状态**：限流桶、余额快照、配置缓存、Pub/Sub。
 - **MySQL 做事实源**：租户、Key、策略、渠道、账单、审计。
 - **Kafka 做解耦**：将 Gateway 热路径与计费系统隔离。
 
-15 天目标不是完成所有生产能力，而是完成一个架构闭环清晰、核心风险已验证、后续可工程化拆分的 Alpha 版本。
+Alpha 版本已完成架构闭环与核心风险验证；后续工作聚焦 §10 生产化待办。

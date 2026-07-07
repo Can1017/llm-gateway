@@ -1,0 +1,178 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.arkgateway.admin.mapper.BillingLedgerStatsMapper">
+
+    <sql id="usageTimeFilter">
+        bl.tenant_id = #{tenantId}
+        AND bl.created_at &gt;= #{startAt}
+        AND bl.created_at &lt; #{endExclusive}
+    </sql>
+
+    <select id="aggregateByModel" resultType="com.arkgateway.admin.dto.stats.StatsUsageAggregateRow">
+        SELECT
+            bl.model_name AS dimension_key,
+            bl.model_name AS dimension_label,
+            COALESCE(SUM(bl.total_tokens), 0) AS total_tokens,
+            COALESCE(SUM(bl.cost_units), 0) AS cost_units,
+            COALESCE(SUM(bl.request_count), 0) AS request_count
+        FROM billing_ledger bl
+        WHERE <include refid="usageTimeFilter"/>
+        GROUP BY bl.model_name
+        ORDER BY cost_units DESC, total_tokens DESC
+    </select>
+
+    <select id="aggregateByChannel" resultType="com.arkgateway.admin.dto.stats.StatsUsageAggregateRow">
+        SELECT
+            CAST(bl.channel_id AS CHAR) AS dimension_key,
+            COALESCE(c.name, CONCAT('channel#', bl.channel_id)) AS dimension_label,
+            COALESCE(SUM(bl.total_tokens), 0) AS total_tokens,
+            COALESCE(SUM(bl.cost_units), 0) AS cost_units,
+            COALESCE(SUM(bl.request_count), 0) AS request_count
+        FROM billing_ledger bl
+        LEFT JOIN channel c ON c.id = bl.channel_id AND c.is_deleted = 0
+        WHERE <include refid="usageTimeFilter"/>
+        GROUP BY bl.channel_id, c.name
+        ORDER BY cost_units DESC, total_tokens DESC
+    </select>
+
+    <select id="aggregateByApiKey" resultType="com.arkgateway.admin.dto.stats.StatsUsageAggregateRow">
+        SELECT
+            CAST(bl.api_key_id AS CHAR) AS dimension_key,
+            COALESCE(
+                NULLIF(CONCAT(ak.name, ' (', ak.key_prefix, ')'), ' ()'),
+                CONCAT('key#', bl.api_key_id)
+            ) AS dimension_label,
+            COALESCE(SUM(bl.total_tokens), 0) AS total_tokens,
+            COALESCE(SUM(bl.cost_units), 0) AS cost_units,
+            COALESCE(SUM(bl.request_count), 0) AS request_count
+        FROM billing_ledger bl
+        LEFT JOIN api_key ak ON ak.id = bl.api_key_id AND ak.is_deleted = 0
+        WHERE <include refid="usageTimeFilter"/>
+        GROUP BY bl.api_key_id, ak.name, ak.key_prefix
+        ORDER BY cost_units DESC, total_tokens DESC
+    </select>
+
+    <select id="aggregateByUser" resultType="com.arkgateway.admin.dto.stats.StatsUsageAggregateRow">
+        SELECT
+            CAST(COALESCE(ak.user_id, 0) AS CHAR) AS dimension_key,
+            CASE
+                WHEN ak.user_id IS NULL THEN '未绑定用户'
+                ELSE COALESCE(NULLIF(u.display_name, ''), u.username, CONCAT('user#', ak.user_id))
+            END AS dimension_label,
+            COALESCE(SUM(bl.total_tokens), 0) AS total_tokens,
+            COALESCE(SUM(bl.cost_units), 0) AS cost_units,
+            COALESCE(SUM(bl.request_count), 0) AS request_count
+        FROM billing_ledger bl
+        LEFT JOIN api_key ak ON ak.id = bl.api_key_id AND ak.is_deleted = 0
+        LEFT JOIN `user` u ON u.id = ak.user_id AND u.is_deleted = 0
+        WHERE <include refid="usageTimeFilter"/>
+        GROUP BY ak.user_id, u.display_name, u.username
+        ORDER BY cost_units DESC, total_tokens DESC
+    </select>
+
+    <select id="aggregateByDepartment" resultType="com.arkgateway.admin.dto.stats.StatsUsageAggregateRow">
+        SELECT
+            CAST(COALESCE(u.department_id, 0) AS CHAR) AS dimension_key,
+            CASE
+                WHEN u.department_id IS NULL THEN '未分配部门'
+                ELSE COALESCE(d.name, CONCAT('dept#', u.department_id))
+            END AS dimension_label,
+            COALESCE(SUM(bl.total_tokens), 0) AS total_tokens,
+            COALESCE(SUM(bl.cost_units), 0) AS cost_units,
+            COALESCE(SUM(bl.request_count), 0) AS request_count
+        FROM billing_ledger bl
+        LEFT JOIN api_key ak ON ak.id = bl.api_key_id AND ak.is_deleted = 0
+        LEFT JOIN `user` u ON u.id = ak.user_id AND u.is_deleted = 0
+        LEFT JOIN department d ON d.id = u.department_id AND d.is_deleted = 0
+        WHERE <include refid="usageTimeFilter"/>
+        GROUP BY u.department_id, d.name
+        ORDER BY cost_units DESC, total_tokens DESC
+    </select>
+
+    <select id="aggregateByDate" resultType="com.arkgateway.admin.dto.stats.StatsUsageAggregateRow">
+        SELECT
+            DATE_FORMAT(bl.created_at, '%Y-%m-%d') AS dimension_key,
+            DATE_FORMAT(bl.created_at, '%Y-%m-%d') AS dimension_label,
+            COALESCE(SUM(bl.total_tokens), 0) AS total_tokens,
+            COALESCE(SUM(bl.cost_units), 0) AS cost_units,
+            COALESCE(SUM(bl.request_count), 0) AS request_count
+        FROM billing_ledger bl
+        WHERE <include refid="usageTimeFilter"/>
+        GROUP BY DATE_FORMAT(bl.created_at, '%Y-%m-%d')
+        ORDER BY dimension_key ASC
+    </select>
+
+    <select id="aggregateByHour" resultType="com.arkgateway.admin.dto.stats.StatsUsageAggregateRow">
+        SELECT
+            bl.date_hour AS dimension_key,
+            bl.date_hour AS dimension_label,
+            COALESCE(SUM(bl.total_tokens), 0) AS total_tokens,
+            COALESCE(SUM(bl.cost_units), 0) AS cost_units,
+            COALESCE(SUM(bl.request_count), 0) AS request_count
+        FROM billing_ledger bl
+        WHERE <include refid="usageTimeFilter"/>
+        GROUP BY bl.date_hour
+        ORDER BY dimension_key ASC
+    </select>
+
+    <select id="aggregateCacheHitByModel" resultType="com.arkgateway.admin.dto.stats.StatsCacheHitAggregateRow">
+        SELECT
+            bl.model_name AS dimension_key,
+            bl.model_name AS dimension_label,
+            COALESCE(SUM(bl.prompt_cache_hit_tokens), 0) AS cache_hit_tokens,
+            COALESCE(SUM(bl.prompt_cache_miss_tokens), 0) AS cache_miss_tokens,
+            COALESCE(SUM(bl.prompt_cache_write_tokens), 0) AS cache_write_tokens
+        FROM billing_ledger bl
+        WHERE <include refid="usageTimeFilter"/>
+        GROUP BY bl.model_name
+        HAVING (COALESCE(SUM(bl.prompt_cache_hit_tokens), 0)
+             + COALESCE(SUM(bl.prompt_cache_miss_tokens), 0)
+             + COALESCE(SUM(bl.prompt_cache_write_tokens), 0)) &gt; 0
+        ORDER BY cache_hit_tokens DESC
+    </select>
+
+    <select id="aggregateCacheHitByUser" resultType="com.arkgateway.admin.dto.stats.StatsCacheHitAggregateRow">
+        SELECT
+            CAST(COALESCE(ak.user_id, 0) AS CHAR) AS dimension_key,
+            CASE
+                WHEN ak.user_id IS NULL THEN '未绑定用户'
+                ELSE COALESCE(NULLIF(u.display_name, ''), u.username, CONCAT('user#', ak.user_id))
+            END AS dimension_label,
+            COALESCE(SUM(bl.prompt_cache_hit_tokens), 0) AS cache_hit_tokens,
+            COALESCE(SUM(bl.prompt_cache_miss_tokens), 0) AS cache_miss_tokens,
+            COALESCE(SUM(bl.prompt_cache_write_tokens), 0) AS cache_write_tokens
+        FROM billing_ledger bl
+        LEFT JOIN api_key ak ON ak.id = bl.api_key_id AND ak.is_deleted = 0
+        LEFT JOIN `user` u ON u.id = ak.user_id AND u.is_deleted = 0
+        WHERE <include refid="usageTimeFilter"/>
+        GROUP BY ak.user_id, u.display_name, u.username
+        HAVING (COALESCE(SUM(bl.prompt_cache_hit_tokens), 0)
+             + COALESCE(SUM(bl.prompt_cache_miss_tokens), 0)
+             + COALESCE(SUM(bl.prompt_cache_write_tokens), 0)) &gt; 0
+        ORDER BY cache_hit_tokens DESC
+    </select>
+
+    <select id="aggregateCacheHitByDepartment" resultType="com.arkgateway.admin.dto.stats.StatsCacheHitAggregateRow">
+        SELECT
+            CAST(COALESCE(u.department_id, 0) AS CHAR) AS dimension_key,
+            CASE
+                WHEN u.department_id IS NULL THEN '未分配部门'
+                ELSE COALESCE(d.name, CONCAT('dept#', u.department_id))
+            END AS dimension_label,
+            COALESCE(SUM(bl.prompt_cache_hit_tokens), 0) AS cache_hit_tokens,
+            COALESCE(SUM(bl.prompt_cache_miss_tokens), 0) AS cache_miss_tokens,
+            COALESCE(SUM(bl.prompt_cache_write_tokens), 0) AS cache_write_tokens
+        FROM billing_ledger bl
+        LEFT JOIN api_key ak ON ak.id = bl.api_key_id AND ak.is_deleted = 0
+        LEFT JOIN `user` u ON u.id = ak.user_id AND u.is_deleted = 0
+        LEFT JOIN department d ON d.id = u.department_id AND d.is_deleted = 0
+        WHERE <include refid="usageTimeFilter"/>
+        GROUP BY u.department_id, d.name
+        HAVING (COALESCE(SUM(bl.prompt_cache_hit_tokens), 0)
+             + COALESCE(SUM(bl.prompt_cache_miss_tokens), 0)
+             + COALESCE(SUM(bl.prompt_cache_write_tokens), 0)) &gt; 0
+        ORDER BY cache_hit_tokens DESC
+    </select>
+
+</mapper>

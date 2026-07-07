@@ -28,7 +28,7 @@ func TestNewEventCarriesTraceAndRequestIDs(t *testing.T) {
 		Failover:               true,
 	}
 
-	event := NewEvent(ctx, apiKey, "deepseek-flash", stats)
+	event := NewEvent(ctx, apiKey, "deepseek-flash", true, "deepseek", stats)
 	if event.TraceID != traceID {
 		t.Fatalf("TraceID = %q, want %q", event.TraceID, traceID)
 	}
@@ -41,8 +41,8 @@ func TestNewEventCarriesTraceAndRequestIDs(t *testing.T) {
 	if event.ModelName != "deepseek-flash" {
 		t.Fatalf("ModelName = %q", event.ModelName)
 	}
-	if event.CostUnits != 0 {
-		t.Fatalf("CostUnits = %d, want 0", event.CostUnits)
+	if event.Streaming != true || event.UpstreamProvider != "deepseek" {
+		t.Fatalf("audit fields = streaming:%v provider:%q", event.Streaming, event.UpstreamProvider)
 	}
 
 	payload, err := json.Marshal(event)

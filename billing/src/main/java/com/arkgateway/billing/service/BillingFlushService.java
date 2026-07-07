@@ -4,10 +4,12 @@ import com.arkgateway.billing.domain.AggregateKey;
 import com.arkgateway.billing.domain.BatchRow;
 import com.arkgateway.billing.domain.BalanceTarget;
 import com.arkgateway.billing.domain.BalanceTargetResolver;
+import com.arkgateway.billing.domain.BillingEvent;
 import com.arkgateway.billing.domain.ModelPriceSnapshot;
 import com.arkgateway.billing.domain.WindowAccumulator;
 import com.arkgateway.billing.kafka.BillingOffsetTracker;
 import com.arkgateway.billing.persistence.BillingLedgerWriter;
+import com.arkgateway.billing.persistence.RequestLogWriter;
 import com.arkgateway.billing.pricing.CostCalculator;
 import com.arkgateway.billing.pricing.ModelPriceCache;
 import com.arkgateway.billing.redis.BatchBalanceDeductor;
@@ -32,6 +34,7 @@ public class BillingFlushService {
     private final CostCalculator costCalculator;
     private final BatchBalanceDeductor batchBalanceDeductor;
     private final BillingLedgerWriter billingLedgerWriter;
+    private final RequestLogWriter requestLogWriter;
     private final BillingOffsetTracker billingOffsetTracker;
 
     public BillingFlushService(
@@ -39,16 +42,23 @@ public class BillingFlushService {
             CostCalculator costCalculator,
             BatchBalanceDeductor batchBalanceDeductor,
             BillingLedgerWriter billingLedgerWriter,
+            RequestLogWriter requestLogWriter,
             BillingOffsetTracker billingOffsetTracker
     ) {
         this.modelPriceCache = modelPriceCache;
         this.costCalculator = costCalculator;
         this.batchBalanceDeductor = batchBalanceDeductor;
         this.billingLedgerWriter = billingLedgerWriter;
+        this.requestLogWriter = requestLogWriter;
         this.billingOffsetTracker = billingOffsetTracker;
     }
 
-    public void flushSnapshot(Map<AggregateKey, WindowAccumulator> snapshot, Map<TopicPartition, Long> offsetsSnapshot) {
+    public void flushSnapshot(
+            Map<AggregateKey, WindowAccumulator> snapshot,
+            List<BillingEvent> requestLogEvents,
+            Map<TopicPartition, Long> offsetsSnapshot
+    ) {
+        writeRequestLogs(requestLogEvents);
         List<BatchRow> batch = new ArrayList<>(snapshot.size());
         for (Map.Entry<AggregateKey, WindowAccumulator> entry : snapshot.entrySet()) {
             AggregateKey key = entry.getKey();
@@ -102,6 +112,17 @@ public class BillingFlushService {
         }
 
         billingOffsetTracker.requestCommit(offsetsSnapshot);
+    }
+
+    private void writeRequestLogs(List<BillingEvent> requestLogEvents) {
+        if (requestLogEvents == null || requestLogEvents.isEmpty()) {
+            return;
+        }
+        try {
+            requestLogWriter.writeBatch(requestLogEvents);
+        } catch (Exception ex) {
+            log.error("request log batch write failed events={}", requestLogEvents.size(), ex);
+        }
     }
 
     private String buildLedgerNo(AggregateKey key) {
