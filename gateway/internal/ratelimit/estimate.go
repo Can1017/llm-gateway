@@ -2,7 +2,8 @@ package ratelimit
 
 import (
 	"encoding/json"
-	"unicode/utf8"
+	"math"
+	"unicode"
 )
 
 const DefaultEstimatedOutputTokens = 4096
@@ -17,7 +18,7 @@ type contentPart struct {
 }
 
 // EstimateRequestTokens reserves TPM for prompt + expected completion before upstream call.
-// Prompt tokens are estimated from message text; output uses max_tokens (or default 1024).
+// Prompt tokens use DeepSeek-style character weights; output uses max_tokens (or default).
 func EstimateRequestTokens(messages []json.RawMessage, maxTokens *int) int {
 	prompt := estimatePromptTokens(messages)
 	output := estimateOutputTokens(maxTokens)
@@ -33,19 +34,19 @@ func estimatePromptTokens(messages []json.RawMessage) int {
 		return 1
 	}
 
-	charCount := 0
+	var total float64
 	for _, raw := range messages {
 		var msg tokenEstimateMessage
 		if err := json.Unmarshal(raw, &msg); err != nil {
-			charCount += len(raw)
+			total += estimateTextTokenWeight(string(raw))
 			continue
 		}
-		charCount += estimateContentChars(msg.Content)
+		total += estimateContentTokenWeight(msg.Content)
 	}
-	return charsToEstimatedTokens(charCount)
+	return ceilTokenEstimate(total)
 }
 
-func estimateContentChars(content json.RawMessage) int {
+func estimateContentTokenWeight(content json.RawMessage) float64 {
 	if len(content) == 0 {
 		return 0
 	}
@@ -62,35 +63,63 @@ func estimateContentChars(content json.RawMessage) int {
 	case '"':
 		var text string
 		if err := json.Unmarshal(trimmed, &text); err == nil {
-			return utf8.RuneCountInString(text)
+			return estimateTextTokenWeight(text)
 		}
 	case '[':
 		var parts []json.RawMessage
 		if err := json.Unmarshal(trimmed, &parts); err == nil {
-			total := 0
+			var total float64
 			for _, part := range parts {
-				total += estimateContentPartChars(part)
+				total += estimateContentPartTokenWeight(part)
 			}
 			return total
 		}
 	}
-	return len(trimmed)
+	return estimateTextTokenWeight(string(trimmed))
 }
 
-func estimateContentPartChars(part json.RawMessage) int {
+func estimateContentPartTokenWeight(part json.RawMessage) float64 {
 	var block contentPart
 	if err := json.Unmarshal(part, &block); err == nil && block.Text != "" {
-		return utf8.RuneCountInString(block.Text)
+		return estimateTextTokenWeight(block.Text)
 	}
-	return len(part)
+	return estimateTextTokenWeight(string(part))
 }
 
-func charsToEstimatedTokens(charCount int) int {
-	if charCount <= 0 {
+// estimateTextTokenWeight applies DeepSeek public guidance for TPM pre-reservation:
+//   - ~0.3 token per English letter
+//   - ~0.6 token per Chinese character
+//   - digits/symbols/whitespace: 1 token each (conservative pre-deduct)
+func estimateTextTokenWeight(text string) float64 {
+	if text == "" {
+		return 0
+	}
+	var total float64
+	for _, r := range text {
+		total += runeTokenWeight(r)
+	}
+	return total
+}
+
+func runeTokenWeight(r rune) float64 {
+	if isChineseCharacter(r) {
+		return 0.6
+	}
+	if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+		return 0.3
+	}
+	return 1.0
+}
+
+func isChineseCharacter(r rune) bool {
+	return unicode.Is(unicode.Han, r)
+}
+
+func ceilTokenEstimate(weight float64) int {
+	if weight <= 0 {
 		return 1
 	}
-	// Fast heuristic: ~3 UTF-8 runes per token for mixed CN/EN prompt text.
-	return (charCount + 2) / 3
+	return int(math.Ceil(weight))
 }
 
 func estimateOutputTokens(maxTokens *int) int {
