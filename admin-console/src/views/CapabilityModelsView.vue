@@ -9,14 +9,13 @@ import {
   NInputNumber,
   NModal,
   NProgress,
-  NSelect,
   NSpace,
   NTag,
   useDialog,
   useMessage,
   type DataTableColumns,
 } from 'naive-ui'
-import { computed, h, onMounted, reactive, ref } from 'vue'
+import { h, onMounted, reactive, ref } from 'vue'
 import {
   createCapabilityModel,
   disableCapabilityModel,
@@ -24,16 +23,12 @@ import {
   listCapabilityModels,
   updateCapabilityModel,
 } from '@/api/capabilityModels'
-import { listChannels } from '@/api/channels'
 import JsonPanel from '@/components/JsonPanel.vue'
+import ChannelSelect from '@/components/lookup/ChannelSelect.vue'
+import TenantSelect from '@/components/lookup/TenantSelect.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import { useDebugPanel } from '@/composables/useDebugPanel'
-import type {
-  CapabilityModelResponse,
-  CapabilityModelSummaryResponse,
-  ChannelResponse,
-} from '@/types/entities'
-import { ENTITY_STATUS } from '@/utils/constants'
+import type { CapabilityModelResponse, CapabilityModelSummaryResponse } from '@/types/entities'
 
 interface RouteFormRow {
   channelId: number | null
@@ -48,7 +43,6 @@ const { setDebugData } = useDebugPanel()
 const loading = ref(false)
 const records = ref<CapabilityModelSummaryResponse[]>([])
 const total = ref(0)
-const channels = ref<ChannelResponse[]>([])
 const showCreateModal = ref(false)
 const showDetailModal = ref(false)
 const detail = ref<CapabilityModelResponse | null>(null)
@@ -72,10 +66,6 @@ const createForm = reactive({
 
 const editRoutes = ref<RouteFormRow[]>([])
 
-const channelOptions = computed(() =>
-  channels.value.map((c) => ({ label: `#${c.id} ${c.name}`, value: c.id })),
-)
-
 const columns: DataTableColumns<CapabilityModelSummaryResponse> = [
   { title: 'Gateway 模型', key: 'gatewayModelName' },
   { title: '租户 ID', key: 'tenantId', width: 90, render: (row) => row.tenantId ?? '全局' },
@@ -94,11 +84,6 @@ const columns: DataTableColumns<CapabilityModelSummaryResponse> = [
       }),
   },
 ]
-
-async function loadChannels() {
-  const result = await listChannels({ status: ENTITY_STATUS.ENABLED, pageNo: 1, pageSize: 200 })
-  channels.value = result.records
-}
 
 async function loadData() {
   loading.value = true
@@ -261,10 +246,7 @@ function confirmDisable(row: CapabilityModelSummaryResponse) {
   })
 }
 
-onMounted(async () => {
-  await loadChannels()
-  await loadData()
-})
+onMounted(loadData)
 </script>
 
 <template>
@@ -277,7 +259,7 @@ onMounted(async () => {
 
     <n-space style="margin-bottom: 12px">
       <n-input v-model:value="filters.gatewayModelName" placeholder="Gateway 模型名" clearable style="width: 200px" />
-      <n-input-number v-model:value="filters.tenantId" placeholder="租户 ID" clearable style="width: 140px" />
+      <TenantSelect v-model:value="filters.tenantId" placeholder="选择租户" style="width: 220px" />
       <n-button @click="() => { filters.pageNo = 1; loadData() }">查询</n-button>
     </n-space>
 
@@ -299,18 +281,13 @@ onMounted(async () => {
         <n-form-item label="Gateway 模型名" required>
           <n-input v-model:value="createForm.gatewayModelName" placeholder="如 text-budget" />
         </n-form-item>
-        <n-form-item label="租户 ID">
-          <n-input-number v-model:value="createForm.tenantId" :min="1" clearable style="width: 100%" placeholder="留空为全局" />
+        <n-form-item label="租户">
+          <TenantSelect v-model:value="createForm.tenantId" placeholder="留空为全局" />
         </n-form-item>
         <n-form-item label="渠道路由" required>
           <n-space vertical style="width: 100%">
             <div v-for="(route, index) in createForm.routes" :key="index" class="route-row">
-              <n-select
-                v-model:value="route.channelId"
-                :options="channelOptions"
-                placeholder="渠道"
-                style="width: 180px"
-              />
+              <ChannelSelect v-model:value="route.channelId" :clearable="false" style="width: 180px" />
               <n-input v-model:value="route.upstreamModelName" placeholder="上游模型名" style="flex: 1" />
               <n-input-number v-model:value="route.weight" :min="1" placeholder="权重" style="width: 100px" />
               <n-button quaternary type="error" @click="removeCreateRoute(index)">删</n-button>
@@ -356,12 +333,7 @@ onMounted(async () => {
           <n-form-item label="编辑路由">
             <n-space vertical style="width: 100%">
               <div v-for="(route, index) in editRoutes" :key="index" class="route-row">
-                <n-select
-                  v-model:value="route.channelId"
-                  :options="channelOptions"
-                  placeholder="渠道"
-                  style="width: 180px"
-                />
+                <ChannelSelect v-model:value="route.channelId" :clearable="false" style="width: 180px" />
                 <n-input v-model:value="route.upstreamModelName" placeholder="上游模型名" style="flex: 1" />
                 <n-input-number v-model:value="route.weight" :min="1" style="width: 100px" />
                 <n-button quaternary type="error" @click="removeEditRoute(index)">删</n-button>

@@ -1,0 +1,3960 @@
+openapi: "3.0.1"
+info:
+  title: "API Documentation"
+  version: "1.0"
+paths:
+  /health:
+    get:
+      summary: "health"
+      description: "health"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  key:
+                    type: "string"
+  /api/tenants/{tenantId}/balance:
+    get:
+      summary: "getBalance"
+      description: "getBalance"
+      parameters:
+      - name: "tenantId"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      entityType:
+                        type: "string"
+                        description: ""
+                      entityId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      balanceUnits:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      frozenUnits:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      currency:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    post:
+      summary: "topUp"
+      description: "topUp"
+      parameters:
+      - name: "tenantId"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "amountUnits"
+              type: "object"
+              properties:
+                amountUnits:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      entityType:
+                        type: "string"
+                        description: ""
+                      entityId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      balanceUnits:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      frozenUnits:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      currency:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/users:
+    get:
+      summary: "list"
+      description: "list"
+      parameters:
+      - name: "tenantId"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "departmentId"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "keyword"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "string"
+          nullable: false
+      - name: "status"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "pageNo"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "1"
+      - name: "pageSize"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "20"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      total:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageNo:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageSize:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      records:
+                        type: "array"
+                        description: ""
+                        items:
+                          type: "object"
+                          properties:
+                            id:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            tenantId:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            departmentId:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            username:
+                              type: "string"
+                              description: ""
+                            displayName:
+                              type: "string"
+                              description: ""
+                            email:
+                              type: "string"
+                              description: ""
+                            userType:
+                              type: "string"
+                              description: ""
+                            status:
+                              type: "integer"
+                              description: ""
+                            createdAt:
+                              type: "string"
+                              description: ""
+                            updatedAt:
+                              type: "string"
+                              description: ""
+                          description: "com.arkgateway.admin.dto.user.InternalUserResponse"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    post:
+      summary: "create"
+      description: "create"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "userType"
+              - "username"
+              type: "object"
+              properties:
+                tenantId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                username:
+                  type: "string"
+                  description: ""
+                displayName:
+                  type: "string"
+                  description: ""
+                email:
+                  type: "string"
+                  description: ""
+                userType:
+                  type: "string"
+                  description: "{EMPLOYEE=EMPLOYEE, APPLICATION=APPLICATION}"
+                  enum:
+                  - "EMPLOYEE"
+                  - "APPLICATION"
+                departmentId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      departmentId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      username:
+                        type: "string"
+                        description: ""
+                      displayName:
+                        type: "string"
+                        description: ""
+                      email:
+                        type: "string"
+                        description: ""
+                      userType:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/users/{id}:
+    get:
+      summary: "getById"
+      description: "getById"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      departmentId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      username:
+                        type: "string"
+                        description: ""
+                      displayName:
+                        type: "string"
+                        description: ""
+                      email:
+                        type: "string"
+                        description: ""
+                      userType:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    put:
+      summary: "update"
+      description: "update"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: "object"
+              properties:
+                displayName:
+                  type: "string"
+                  description: ""
+                email:
+                  type: "string"
+                  description: ""
+                userType:
+                  type: "string"
+                  description: "{EMPLOYEE=EMPLOYEE, APPLICATION=APPLICATION}"
+                  enum:
+                  - "EMPLOYEE"
+                  - "APPLICATION"
+                departmentId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                status:
+                  type: "string"
+                  description: "{ENABLED=ENABLED, DISABLED=DISABLED}"
+                  enum:
+                  - "ENABLED"
+                  - "DISABLED"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      departmentId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      username:
+                        type: "string"
+                        description: ""
+                      displayName:
+                        type: "string"
+                        description: ""
+                      email:
+                        type: "string"
+                        description: ""
+                      userType:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    delete:
+      summary: "delete"
+      description: "delete"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "string"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/admin/users:
+    get:
+      summary: "list"
+      description: "list"
+      parameters:
+      - name: "tenantId"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "role"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "string"
+          nullable: false
+      - name: "status"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "pageNo"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "1"
+      - name: "pageSize"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "20"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      total:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageNo:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageSize:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      records:
+                        type: "array"
+                        description: ""
+                        items:
+                          type: "object"
+                          properties:
+                            id:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            username:
+                              type: "string"
+                              description: ""
+                            role:
+                              type: "string"
+                              description: ""
+                            tenantId:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            status:
+                              type: "integer"
+                              description: ""
+                            lastLoginAt:
+                              type: "string"
+                              description: ""
+                            createdAt:
+                              type: "string"
+                              description: ""
+                            updatedAt:
+                              type: "string"
+                              description: ""
+                          description: "com.arkgateway.admin.dto.admin.AdminUserResponse"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    post:
+      summary: "create"
+      description: "create"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "password"
+              - "role"
+              - "username"
+              type: "object"
+              properties:
+                username:
+                  type: "string"
+                  description: ""
+                password:
+                  type: "string"
+                  description: ""
+                role:
+                  type: "string"
+                  description: "{SUPER_ADMIN=SUPER_ADMIN, TENANT_ADMIN=TENANT_ADMIN}"
+                  enum:
+                  - "SUPER_ADMIN"
+                  - "TENANT_ADMIN"
+                tenantId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      username:
+                        type: "string"
+                        description: ""
+                      role:
+                        type: "string"
+                        description: ""
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      status:
+                        type: "integer"
+                        description: ""
+                      lastLoginAt:
+                        type: "string"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/admin/users/{id}:
+    get:
+      summary: "getById"
+      description: "getById"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      username:
+                        type: "string"
+                        description: ""
+                      role:
+                        type: "string"
+                        description: ""
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      status:
+                        type: "integer"
+                        description: ""
+                      lastLoginAt:
+                        type: "string"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    put:
+      summary: "update"
+      description: "update"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: "object"
+              properties:
+                password:
+                  type: "string"
+                  description: ""
+                role:
+                  type: "string"
+                  description: "{SUPER_ADMIN=SUPER_ADMIN, TENANT_ADMIN=TENANT_ADMIN}"
+                  enum:
+                  - "SUPER_ADMIN"
+                  - "TENANT_ADMIN"
+                tenantId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                status:
+                  type: "string"
+                  description: "{ENABLED=ENABLED, DISABLED=DISABLED}"
+                  enum:
+                  - "ENABLED"
+                  - "DISABLED"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      username:
+                        type: "string"
+                        description: ""
+                      role:
+                        type: "string"
+                        description: ""
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      status:
+                        type: "integer"
+                        description: ""
+                      lastLoginAt:
+                        type: "string"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    delete:
+      summary: "disable"
+      description: "disable"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "string"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/tenants/{tenantId}/keys:
+    post:
+      summary: "createForTenant"
+      description: "createForTenant"
+      parameters:
+      - name: "tenantId"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "name"
+              type: "object"
+              properties:
+                name:
+                  type: "string"
+                  description: ""
+                userId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                departmentId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                billingScope:
+                  type: "string"
+                  description: "{TENANT=TENANT, USER=USER}"
+                  enum:
+                  - "TENANT"
+                  - "USER"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      apiKey:
+                        type: "object"
+                        properties:
+                          id:
+                            type: "integer"
+                            description: ""
+                            format: "int64"
+                          tenantId:
+                            type: "integer"
+                            description: ""
+                            format: "int64"
+                          departmentId:
+                            type: "integer"
+                            description: ""
+                            format: "int64"
+                          userId:
+                            type: "integer"
+                            description: ""
+                            format: "int64"
+                          billingScope:
+                            type: "string"
+                            description: ""
+                          name:
+                            type: "string"
+                            description: ""
+                          keyPrefix:
+                            type: "string"
+                            description: ""
+                          status:
+                            type: "integer"
+                            description: ""
+                          expiresAt:
+                            type: "string"
+                            description: ""
+                          createdAt:
+                            type: "string"
+                            description: ""
+                        description: ""
+                      plaintextKey:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/keys/{id}:
+    get:
+      summary: "getById"
+      description: "getById"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      departmentId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      userId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      billingScope:
+                        type: "string"
+                        description: ""
+                      name:
+                        type: "string"
+                        description: ""
+                      keyPrefix:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      expiresAt:
+                        type: "string"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/keys/{id}/disable:
+    put:
+      summary: "disable"
+      description: "disable"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "string"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/keys/{id}/ratelimit:
+    get:
+      summary: "getRateLimit"
+      description: "getRateLimit"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      apiKeyId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      rpmLimit:
+                        type: "integer"
+                        description: ""
+                      tpmLimit:
+                        type: "integer"
+                        description: ""
+                      dailyReqLimit:
+                        type: "integer"
+                        description: ""
+                      dailyTokenLimit:
+                        type: "integer"
+                        description: ""
+                      concurrentLimit:
+                        type: "integer"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    put:
+      summary: "updateRateLimit"
+      description: "updateRateLimit"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "concurrentLimit"
+              - "dailyReqLimit"
+              - "dailyTokenLimit"
+              - "rpmLimit"
+              - "status"
+              - "tpmLimit"
+              type: "object"
+              properties:
+                rpmLimit:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                tpmLimit:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                dailyReqLimit:
+                  type: "integer"
+                  description: ""
+                dailyTokenLimit:
+                  type: "integer"
+                  description: ""
+                concurrentLimit:
+                  minimum: 0
+                  type: "integer"
+                  description: ""
+                status:
+                  type: "integer"
+                  description: ""
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      apiKeyId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      rpmLimit:
+                        type: "integer"
+                        description: ""
+                      tpmLimit:
+                        type: "integer"
+                        description: ""
+                      dailyReqLimit:
+                        type: "integer"
+                        description: ""
+                      dailyTokenLimit:
+                        type: "integer"
+                        description: ""
+                      concurrentLimit:
+                        type: "integer"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/model-prices:
+    get:
+      summary: "list"
+      description: "list"
+      parameters:
+      - name: "modelName"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "string"
+          nullable: false
+      - name: "channelId"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "status"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "pageNo"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "1"
+      - name: "pageSize"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "20"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      total:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageNo:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageSize:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      records:
+                        type: "array"
+                        description: ""
+                        items:
+                          type: "object"
+                          properties:
+                            id:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            modelName:
+                              type: "string"
+                              description: ""
+                            channelId:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            promptPricePer1m:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            promptPriceCacheHitPer1m:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            promptPriceCacheWritePer1m:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            completionPricePer1m:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            currency:
+                              type: "string"
+                              description: ""
+                            status:
+                              type: "integer"
+                              description: ""
+                            createdAt:
+                              type: "string"
+                              description: ""
+                            updatedAt:
+                              type: "string"
+                              description: ""
+                          description: "com.arkgateway.admin.dto.modelprice.ModelPriceResponse"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    post:
+      summary: "create"
+      description: "create"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "channelId"
+              - "completionPricePer1m"
+              - "modelName"
+              - "promptPriceCacheHitPer1m"
+              - "promptPriceCacheWritePer1m"
+              - "promptPricePer1m"
+              type: "object"
+              properties:
+                modelName:
+                  type: "string"
+                  description: ""
+                channelId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                promptPricePer1m:
+                  minimum: 0
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                promptPriceCacheHitPer1m:
+                  minimum: 0
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                promptPriceCacheWritePer1m:
+                  minimum: 0
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                completionPricePer1m:
+                  minimum: 0
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                currency:
+                  type: "string"
+                  description: ""
+                status:
+                  type: "string"
+                  description: "{ENABLED=ENABLED, DISABLED=DISABLED}"
+                  enum:
+                  - "ENABLED"
+                  - "DISABLED"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      modelName:
+                        type: "string"
+                        description: ""
+                      channelId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      promptPricePer1m:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      promptPriceCacheHitPer1m:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      promptPriceCacheWritePer1m:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      completionPricePer1m:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      currency:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/model-prices/{id}:
+    get:
+      summary: "getById"
+      description: "getById"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      modelName:
+                        type: "string"
+                        description: ""
+                      channelId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      promptPricePer1m:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      promptPriceCacheHitPer1m:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      promptPriceCacheWritePer1m:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      completionPricePer1m:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      currency:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    put:
+      summary: "update"
+      description: "update"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: "object"
+              properties:
+                modelName:
+                  type: "string"
+                  description: ""
+                channelId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                promptPricePer1m:
+                  minimum: 0
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                promptPriceCacheHitPer1m:
+                  minimum: 0
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                promptPriceCacheWritePer1m:
+                  minimum: 0
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                completionPricePer1m:
+                  minimum: 0
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                currency:
+                  type: "string"
+                  description: ""
+                status:
+                  type: "string"
+                  description: "{ENABLED=ENABLED, DISABLED=DISABLED}"
+                  enum:
+                  - "ENABLED"
+                  - "DISABLED"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      modelName:
+                        type: "string"
+                        description: ""
+                      channelId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      promptPricePer1m:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      promptPriceCacheHitPer1m:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      promptPriceCacheWritePer1m:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      completionPricePer1m:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      currency:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/tenants:
+    get:
+      summary: "list"
+      description: "list"
+      parameters:
+      - name: "keyword"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "string"
+          nullable: false
+      - name: "status"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "pageNo"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "1"
+      - name: "pageSize"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "20"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      total:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageNo:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageSize:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      records:
+                        type: "array"
+                        description: ""
+                        items:
+                          type: "object"
+                          properties:
+                            id:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            code:
+                              type: "string"
+                              description: ""
+                            name:
+                              type: "string"
+                              description: ""
+                            contactEmail:
+                              type: "string"
+                              description: ""
+                            manager:
+                              type: "string"
+                              description: ""
+                            status:
+                              type: "integer"
+                              description: ""
+                            createdAt:
+                              type: "string"
+                              description: ""
+                            updatedAt:
+                              type: "string"
+                              description: ""
+                          description: "com.arkgateway.admin.dto.tenant.TenantResponse"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    post:
+      summary: "create"
+      description: "create"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "code"
+              - "name"
+              type: "object"
+              properties:
+                code:
+                  type: "string"
+                  description: ""
+                name:
+                  type: "string"
+                  description: ""
+                contactEmail:
+                  type: "string"
+                  description: ""
+                manager:
+                  type: "string"
+                  description: ""
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      code:
+                        type: "string"
+                        description: ""
+                      name:
+                        type: "string"
+                        description: ""
+                      contactEmail:
+                        type: "string"
+                        description: ""
+                      manager:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/tenants/{id}:
+    get:
+      summary: "getById"
+      description: "getById"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      code:
+                        type: "string"
+                        description: ""
+                      name:
+                        type: "string"
+                        description: ""
+                      contactEmail:
+                        type: "string"
+                        description: ""
+                      manager:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    put:
+      summary: "update"
+      description: "update"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: "object"
+              properties:
+                name:
+                  type: "string"
+                  description: ""
+                contactEmail:
+                  type: "string"
+                  description: ""
+                manager:
+                  type: "string"
+                  description: ""
+                status:
+                  type: "string"
+                  description: "{ENABLED=ENABLED, DISABLED=DISABLED}"
+                  enum:
+                  - "ENABLED"
+                  - "DISABLED"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      code:
+                        type: "string"
+                        description: ""
+                      name:
+                        type: "string"
+                        description: ""
+                      contactEmail:
+                        type: "string"
+                        description: ""
+                      manager:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    delete:
+      summary: "delete"
+      description: "delete"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "string"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/departments:
+    get:
+      summary: "list"
+      description: "list"
+      parameters:
+      - name: "tenantId"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "parentId"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "keyword"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "string"
+          nullable: false
+      - name: "status"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "pageNo"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "1"
+      - name: "pageSize"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "20"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      total:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageNo:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageSize:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      records:
+                        type: "array"
+                        description: ""
+                        items:
+                          type: "object"
+                          properties:
+                            id:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            tenantId:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            parentId:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            code:
+                              type: "string"
+                              description: ""
+                            name:
+                              type: "string"
+                              description: ""
+                            status:
+                              type: "integer"
+                              description: ""
+                            createdAt:
+                              type: "string"
+                              description: ""
+                            updatedAt:
+                              type: "string"
+                              description: ""
+                          description: "com.arkgateway.admin.dto.department.DepartmentResponse"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    post:
+      summary: "create"
+      description: "create"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "code"
+              - "name"
+              type: "object"
+              properties:
+                tenantId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                parentId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                code:
+                  type: "string"
+                  description: ""
+                name:
+                  type: "string"
+                  description: ""
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      parentId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      code:
+                        type: "string"
+                        description: ""
+                      name:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/departments/{id}:
+    get:
+      summary: "getById"
+      description: "getById"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      parentId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      code:
+                        type: "string"
+                        description: ""
+                      name:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    put:
+      summary: "update"
+      description: "update"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: "object"
+              properties:
+                name:
+                  type: "string"
+                  description: ""
+                parentId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                status:
+                  type: "string"
+                  description: "{ENABLED=ENABLED, DISABLED=DISABLED}"
+                  enum:
+                  - "ENABLED"
+                  - "DISABLED"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      parentId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      code:
+                        type: "string"
+                        description: ""
+                      name:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    delete:
+      summary: "delete"
+      description: "delete"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "string"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/model-mappings:
+    get:
+      summary: "list"
+      description: "list"
+      parameters:
+      - name: "tenantId"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "gatewayModelName"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "string"
+          nullable: false
+      - name: "channelId"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "status"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "pageNo"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "1"
+      - name: "pageSize"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "20"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      total:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageNo:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageSize:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      records:
+                        type: "array"
+                        description: ""
+                        items:
+                          type: "object"
+                          properties:
+                            id:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            tenantId:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            gatewayModelName:
+                              type: "string"
+                              description: ""
+                            channelId:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            upstreamModelName:
+                              type: "string"
+                              description: ""
+                            weight:
+                              type: "integer"
+                              description: ""
+                            canaryPercent:
+                              type: "integer"
+                              description: ""
+                            status:
+                              type: "integer"
+                              description: ""
+                            createdAt:
+                              type: "string"
+                              description: ""
+                            updatedAt:
+                              type: "string"
+                              description: ""
+                          description: "com.arkgateway.admin.dto.modelmapping.ModelMappingResponse"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    post:
+      summary: "create"
+      description: "create"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "channelId"
+              - "gatewayModelName"
+              - "upstreamModelName"
+              type: "object"
+              properties:
+                tenantId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                gatewayModelName:
+                  type: "string"
+                  description: ""
+                channelId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                upstreamModelName:
+                  type: "string"
+                  description: ""
+                weight:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                canaryPercent:
+                  maximum: 100
+                  minimum: 0
+                  type: "integer"
+                  description: ""
+                status:
+                  type: "string"
+                  description: "{ENABLED=ENABLED, DISABLED=DISABLED}"
+                  enum:
+                  - "ENABLED"
+                  - "DISABLED"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      gatewayModelName:
+                        type: "string"
+                        description: ""
+                      channelId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      upstreamModelName:
+                        type: "string"
+                        description: ""
+                      weight:
+                        type: "integer"
+                        description: ""
+                      canaryPercent:
+                        type: "integer"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/model-mappings/{id}:
+    get:
+      summary: "getById"
+      description: "getById"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      gatewayModelName:
+                        type: "string"
+                        description: ""
+                      channelId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      upstreamModelName:
+                        type: "string"
+                        description: ""
+                      weight:
+                        type: "integer"
+                        description: ""
+                      canaryPercent:
+                        type: "integer"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    put:
+      summary: "update"
+      description: "update"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: "object"
+              properties:
+                tenantId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                gatewayModelName:
+                  type: "string"
+                  description: ""
+                channelId:
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+                upstreamModelName:
+                  type: "string"
+                  description: ""
+                weight:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                canaryPercent:
+                  maximum: 100
+                  minimum: 0
+                  type: "integer"
+                  description: ""
+                status:
+                  type: "string"
+                  description: "{ENABLED=ENABLED, DISABLED=DISABLED}"
+                  enum:
+                  - "ENABLED"
+                  - "DISABLED"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      gatewayModelName:
+                        type: "string"
+                        description: ""
+                      channelId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      upstreamModelName:
+                        type: "string"
+                        description: ""
+                      weight:
+                        type: "integer"
+                        description: ""
+                      canaryPercent:
+                        type: "integer"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    delete:
+      summary: "delete"
+      description: "delete"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "string"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/users/{userId}/balance:
+    get:
+      summary: "getBalance"
+      description: "getBalance"
+      parameters:
+      - name: "userId"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      entityType:
+                        type: "string"
+                        description: ""
+                      entityId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      balanceUnits:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      frozenUnits:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      currency:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    post:
+      summary: "topUp"
+      description: "topUp"
+      parameters:
+      - name: "userId"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "amountUnits"
+              type: "object"
+              properties:
+                amountUnits:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                  format: "int64"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      entityType:
+                        type: "string"
+                        description: ""
+                      entityId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      balanceUnits:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      frozenUnits:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      currency:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/channels:
+    get:
+      summary: "list"
+      description: "list"
+      parameters:
+      - name: "provider"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "string"
+          nullable: false
+      - name: "status"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "priority"
+        in: "query"
+        description: ""
+        required: false
+        schema:
+          type: "integer"
+          nullable: false
+      - name: "pageNo"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "1"
+      - name: "pageSize"
+        in: "query"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+          nullable: false
+          default: "20"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      total:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageNo:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      pageSize:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      records:
+                        type: "array"
+                        description: ""
+                        items:
+                          type: "object"
+                          properties:
+                            id:
+                              type: "integer"
+                              description: ""
+                              format: "int64"
+                            name:
+                              type: "string"
+                              description: ""
+                            provider:
+                              type: "string"
+                              description: ""
+                            baseUrl:
+                              type: "string"
+                              description: ""
+                            weight:
+                              type: "integer"
+                              description: ""
+                            priority:
+                              type: "integer"
+                              description: ""
+                            firstChunkTimeoutMs:
+                              type: "integer"
+                              description: ""
+                            connectTimeoutMs:
+                              type: "integer"
+                              description: ""
+                            readTimeoutMs:
+                              type: "integer"
+                              description: ""
+                            healthCheckPath:
+                              type: "string"
+                              description: ""
+                            status:
+                              type: "integer"
+                              description: ""
+                            createdAt:
+                              type: "string"
+                              description: ""
+                            updatedAt:
+                              type: "string"
+                              description: ""
+                          description: "com.arkgateway.admin.dto.channel.ChannelResponse"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    post:
+      summary: "create"
+      description: "create"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "baseUrl"
+              - "name"
+              - "provider"
+              type: "object"
+              properties:
+                name:
+                  type: "string"
+                  description: ""
+                provider:
+                  type: "string"
+                  description: ""
+                baseUrl:
+                  type: "string"
+                  description: ""
+                weight:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                priority:
+                  minimum: 0
+                  type: "integer"
+                  description: ""
+                firstChunkTimeoutMs:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                connectTimeoutMs:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                readTimeoutMs:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                healthCheckPath:
+                  type: "string"
+                  description: ""
+                status:
+                  type: "string"
+                  description: "{ENABLED=ENABLED, DISABLED=DISABLED}"
+                  enum:
+                  - "ENABLED"
+                  - "DISABLED"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      name:
+                        type: "string"
+                        description: ""
+                      provider:
+                        type: "string"
+                        description: ""
+                      baseUrl:
+                        type: "string"
+                        description: ""
+                      weight:
+                        type: "integer"
+                        description: ""
+                      priority:
+                        type: "integer"
+                        description: ""
+                      firstChunkTimeoutMs:
+                        type: "integer"
+                        description: ""
+                      connectTimeoutMs:
+                        type: "integer"
+                        description: ""
+                      readTimeoutMs:
+                        type: "integer"
+                        description: ""
+                      healthCheckPath:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/channels/{id}:
+    get:
+      summary: "getById"
+      description: "getById"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      name:
+                        type: "string"
+                        description: ""
+                      provider:
+                        type: "string"
+                        description: ""
+                      baseUrl:
+                        type: "string"
+                        description: ""
+                      weight:
+                        type: "integer"
+                        description: ""
+                      priority:
+                        type: "integer"
+                        description: ""
+                      firstChunkTimeoutMs:
+                        type: "integer"
+                        description: ""
+                      connectTimeoutMs:
+                        type: "integer"
+                        description: ""
+                      readTimeoutMs:
+                        type: "integer"
+                        description: ""
+                      healthCheckPath:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    put:
+      summary: "update"
+      description: "update"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: "object"
+              properties:
+                name:
+                  type: "string"
+                  description: ""
+                provider:
+                  type: "string"
+                  description: ""
+                baseUrl:
+                  type: "string"
+                  description: ""
+                weight:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                priority:
+                  minimum: 0
+                  type: "integer"
+                  description: ""
+                firstChunkTimeoutMs:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                connectTimeoutMs:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                readTimeoutMs:
+                  minimum: 1
+                  type: "integer"
+                  description: ""
+                healthCheckPath:
+                  type: "string"
+                  description: ""
+                status:
+                  type: "string"
+                  description: "{ENABLED=ENABLED, DISABLED=DISABLED}"
+                  enum:
+                  - "ENABLED"
+                  - "DISABLED"
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      name:
+                        type: "string"
+                        description: ""
+                      provider:
+                        type: "string"
+                        description: ""
+                      baseUrl:
+                        type: "string"
+                        description: ""
+                      weight:
+                        type: "integer"
+                        description: ""
+                      priority:
+                        type: "integer"
+                        description: ""
+                      firstChunkTimeoutMs:
+                        type: "integer"
+                        description: ""
+                      connectTimeoutMs:
+                        type: "integer"
+                        description: ""
+                      readTimeoutMs:
+                        type: "integer"
+                        description: ""
+                      healthCheckPath:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+    delete:
+      summary: "delete"
+      description: "delete"
+      parameters:
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "string"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/channels/{channelId}/keys:
+    get:
+      summary: "list"
+      description: "list"
+      parameters:
+      - name: "channelId"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "array"
+                    description: ""
+                    items:
+                      type: "object"
+                      properties:
+                        id:
+                          type: "integer"
+                          description: ""
+                          format: "int64"
+                        channelId:
+                          type: "integer"
+                          description: ""
+                          format: "int64"
+                        name:
+                          type: "string"
+                          description: ""
+                        keyPrefix:
+                          type: "string"
+                          description: ""
+                        status:
+                          type: "integer"
+                          description: ""
+                        expiresAt:
+                          type: "string"
+                          description: ""
+                        lastUsedAt:
+                          type: "string"
+                          description: ""
+                        createdAt:
+                          type: "string"
+                          description: ""
+                        updatedAt:
+                          type: "string"
+                          description: ""
+                      description: "com.arkgateway.admin.dto.channelkey.ChannelApiKeyResponse"
+                  message:
+                    type: "string"
+                    description: ""
+    post:
+      summary: "create"
+      description: "create"
+      parameters:
+      - name: "channelId"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "name"
+              - "upstreamKey"
+              type: "object"
+              properties:
+                name:
+                  type: "string"
+                  description: ""
+                upstreamKey:
+                  type: "string"
+                  description: ""
+                expiresAt:
+                  type: "string"
+                  description: ""
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      channelId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      name:
+                        type: "string"
+                        description: ""
+                      keyPrefix:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      expiresAt:
+                        type: "string"
+                        description: ""
+                      lastUsedAt:
+                        type: "string"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/channels/{channelId}/keys/{id}/rotate:
+    put:
+      summary: "rotate"
+      description: "rotate"
+      parameters:
+      - name: "channelId"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "name"
+              - "upstreamKey"
+              type: "object"
+              properties:
+                name:
+                  type: "string"
+                  description: ""
+                upstreamKey:
+                  type: "string"
+                  description: ""
+                expiresAt:
+                  type: "string"
+                  description: ""
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      id:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      channelId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      name:
+                        type: "string"
+                        description: ""
+                      keyPrefix:
+                        type: "string"
+                        description: ""
+                      status:
+                        type: "integer"
+                        description: ""
+                      expiresAt:
+                        type: "string"
+                        description: ""
+                      lastUsedAt:
+                        type: "string"
+                        description: ""
+                      createdAt:
+                        type: "string"
+                        description: ""
+                      updatedAt:
+                        type: "string"
+                        description: ""
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/channels/{channelId}/keys/{id}/revoke:
+    put:
+      summary: "revoke"
+      description: "revoke"
+      parameters:
+      - name: "channelId"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      - name: "id"
+        in: "path"
+        description: ""
+        required: true
+        schema:
+          type: "integer"
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "string"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+  /api/admin/auth/login:
+    post:
+      summary: "login"
+      description: "login"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              required:
+              - "password"
+              - "username"
+              type: "object"
+              properties:
+                username:
+                  type: "string"
+                  description: ""
+                password:
+                  type: "string"
+                  description: ""
+              description: ""
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                type: "object"
+                properties:
+                  success:
+                    type: "boolean"
+                    description: ""
+                  data:
+                    type: "object"
+                    properties:
+                      token:
+                        type: "string"
+                        description: ""
+                      adminUserId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                      username:
+                        type: "string"
+                        description: ""
+                      role:
+                        type: "string"
+                        description: ""
+                      tenantId:
+                        type: "integer"
+                        description: ""
+                        format: "int64"
+                    description: ""
+                  message:
+                    type: "string"
+                    description: ""
+components:
+  schemas:
+    com.arkgateway.admin.dto.balance.BalanceResponse:
+      type: "object"
+      properties:
+        entityType:
+          type: "string"
+          description: ""
+        entityId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        balanceUnits:
+          type: "integer"
+          description: ""
+          format: "int64"
+        frozenUnits:
+          type: "integer"
+          description: ""
+          format: "int64"
+        currency:
+          type: "string"
+          description: ""
+        updatedAt:
+          type: "string"
+          description: ""
+      description: ""
+    com.arkgateway.admin.dto.user.InternalUserResponse:
+      type: "object"
+      properties:
+        id:
+          type: "integer"
+          description: ""
+          format: "int64"
+        tenantId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        departmentId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        username:
+          type: "string"
+          description: ""
+        displayName:
+          type: "string"
+          description: ""
+        email:
+          type: "string"
+          description: ""
+        userType:
+          type: "string"
+          description: ""
+        status:
+          type: "integer"
+          description: ""
+        createdAt:
+          type: "string"
+          description: ""
+        updatedAt:
+          type: "string"
+          description: ""
+      description: ""
+    com.arkgateway.admin.dto.admin.AdminUserResponse:
+      type: "object"
+      properties:
+        id:
+          type: "integer"
+          description: ""
+          format: "int64"
+        username:
+          type: "string"
+          description: ""
+        role:
+          type: "string"
+          description: ""
+        tenantId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        status:
+          type: "integer"
+          description: ""
+        lastLoginAt:
+          type: "string"
+          description: ""
+        createdAt:
+          type: "string"
+          description: ""
+        updatedAt:
+          type: "string"
+          description: ""
+      description: ""
+    com.arkgateway.admin.dto.apikey.ApiKeyResponse:
+      type: "object"
+      properties:
+        id:
+          type: "integer"
+          description: ""
+          format: "int64"
+        tenantId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        departmentId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        userId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        billingScope:
+          type: "string"
+          description: ""
+        name:
+          type: "string"
+          description: ""
+        keyPrefix:
+          type: "string"
+          description: ""
+        status:
+          type: "integer"
+          description: ""
+        expiresAt:
+          type: "string"
+          description: ""
+        createdAt:
+          type: "string"
+          description: ""
+      description: ""
+    com.arkgateway.admin.dto.apikey.CreateApiKeyResult:
+      type: "object"
+      properties:
+        apiKey:
+          type: "object"
+          properties:
+            id:
+              type: "integer"
+              description: ""
+              format: "int64"
+            tenantId:
+              type: "integer"
+              description: ""
+              format: "int64"
+            departmentId:
+              type: "integer"
+              description: ""
+              format: "int64"
+            userId:
+              type: "integer"
+              description: ""
+              format: "int64"
+            billingScope:
+              type: "string"
+              description: ""
+            name:
+              type: "string"
+              description: ""
+            keyPrefix:
+              type: "string"
+              description: ""
+            status:
+              type: "integer"
+              description: ""
+            expiresAt:
+              type: "string"
+              description: ""
+            createdAt:
+              type: "string"
+              description: ""
+          description: ""
+        plaintextKey:
+          type: "string"
+          description: ""
+      description: ""
+    com.arkgateway.admin.dto.apikey.ApiKeyRateLimitResponse:
+      type: "object"
+      properties:
+        apiKeyId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        rpmLimit:
+          type: "integer"
+          description: ""
+        tpmLimit:
+          type: "integer"
+          description: ""
+        dailyReqLimit:
+          type: "integer"
+          description: ""
+        dailyTokenLimit:
+          type: "integer"
+          description: ""
+        concurrentLimit:
+          type: "integer"
+          description: ""
+        status:
+          type: "integer"
+          description: ""
+        updatedAt:
+          type: "string"
+          description: ""
+      description: ""
+    com.arkgateway.admin.dto.modelprice.ModelPriceResponse:
+      type: "object"
+      properties:
+        id:
+          type: "integer"
+          description: ""
+          format: "int64"
+        modelName:
+          type: "string"
+          description: ""
+        channelId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        promptPricePer1m:
+          type: "integer"
+          description: ""
+          format: "int64"
+        promptPriceCacheHitPer1m:
+          type: "integer"
+          description: ""
+          format: "int64"
+        promptPriceCacheWritePer1m:
+          type: "integer"
+          description: ""
+          format: "int64"
+        completionPricePer1m:
+          type: "integer"
+          description: ""
+          format: "int64"
+        currency:
+          type: "string"
+          description: ""
+        status:
+          type: "integer"
+          description: ""
+        createdAt:
+          type: "string"
+          description: ""
+        updatedAt:
+          type: "string"
+          description: ""
+      description: ""
+    com.arkgateway.admin.dto.tenant.TenantResponse:
+      type: "object"
+      properties:
+        id:
+          type: "integer"
+          description: ""
+          format: "int64"
+        code:
+          type: "string"
+          description: ""
+        name:
+          type: "string"
+          description: ""
+        contactEmail:
+          type: "string"
+          description: ""
+        manager:
+          type: "string"
+          description: ""
+        status:
+          type: "integer"
+          description: ""
+        createdAt:
+          type: "string"
+          description: ""
+        updatedAt:
+          type: "string"
+          description: ""
+      description: ""
+    com.arkgateway.admin.dto.department.DepartmentResponse:
+      type: "object"
+      properties:
+        id:
+          type: "integer"
+          description: ""
+          format: "int64"
+        tenantId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        parentId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        code:
+          type: "string"
+          description: ""
+        name:
+          type: "string"
+          description: ""
+        status:
+          type: "integer"
+          description: ""
+        createdAt:
+          type: "string"
+          description: ""
+        updatedAt:
+          type: "string"
+          description: ""
+      description: ""
+    com.arkgateway.admin.dto.modelmapping.ModelMappingResponse:
+      type: "object"
+      properties:
+        id:
+          type: "integer"
+          description: ""
+          format: "int64"
+        tenantId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        gatewayModelName:
+          type: "string"
+          description: ""
+        channelId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        upstreamModelName:
+          type: "string"
+          description: ""
+        weight:
+          type: "integer"
+          description: ""
+        canaryPercent:
+          type: "integer"
+          description: ""
+        status:
+          type: "integer"
+          description: ""
+        createdAt:
+          type: "string"
+          description: ""
+        updatedAt:
+          type: "string"
+          description: ""
+      description: ""
+    com.arkgateway.admin.dto.channel.ChannelResponse:
+      type: "object"
+      properties:
+        id:
+          type: "integer"
+          description: ""
+          format: "int64"
+        name:
+          type: "string"
+          description: ""
+        provider:
+          type: "string"
+          description: ""
+        baseUrl:
+          type: "string"
+          description: ""
+        weight:
+          type: "integer"
+          description: ""
+        priority:
+          type: "integer"
+          description: ""
+        firstChunkTimeoutMs:
+          type: "integer"
+          description: ""
+        connectTimeoutMs:
+          type: "integer"
+          description: ""
+        readTimeoutMs:
+          type: "integer"
+          description: ""
+        healthCheckPath:
+          type: "string"
+          description: ""
+        status:
+          type: "integer"
+          description: ""
+        createdAt:
+          type: "string"
+          description: ""
+        updatedAt:
+          type: "string"
+          description: ""
+      description: ""
+    com.arkgateway.admin.dto.channelkey.ChannelApiKeyResponse:
+      type: "object"
+      properties:
+        id:
+          type: "integer"
+          description: ""
+          format: "int64"
+        channelId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        name:
+          type: "string"
+          description: ""
+        keyPrefix:
+          type: "string"
+          description: ""
+        status:
+          type: "integer"
+          description: ""
+        expiresAt:
+          type: "string"
+          description: ""
+        lastUsedAt:
+          type: "string"
+          description: ""
+        createdAt:
+          type: "string"
+          description: ""
+        updatedAt:
+          type: "string"
+          description: ""
+      description: ""
+    com.arkgateway.admin.dto.auth.LoginResponse:
+      type: "object"
+      properties:
+        token:
+          type: "string"
+          description: ""
+        adminUserId:
+          type: "integer"
+          description: ""
+          format: "int64"
+        username:
+          type: "string"
+          description: ""
+        role:
+          type: "string"
+          description: ""
+        tenantId:
+          type: "integer"
+          description: ""
+          format: "int64"
+      description: ""

@@ -92,7 +92,7 @@ Proxy architecture: **shared `failoverLoop` + two attempt functions** (`streamOn
 
 **Both modes:**
 - Shared `failoverLoop`: resolveRoute (with exclude list) → try (streamOnce / syncOnce) → circuit callback → up to 8 attempts.
-- Log failover to console + `failover_events`; annotate `request_logs` with `upstream_source` and `failover`.
+- Log failover to console + `failover_events`; carry `failover` in Kafka BillingEvent for Billing Engine to persist `request_log`.
 
 ### Circuit breaker
 
@@ -136,16 +136,99 @@ config:model:price:{modelName}:{channelId}
 
 ## Async Billing
 
+### Gateway side
+
 - Gateway emits `BillingEvent` **after stream ends** (success or terminal failure with usage). Event carries `billingScope` + `userId` + `promptCacheHitTokens` / `promptCacheMissTokens` / `promptCacheWriteTokens` alongside `apiKeyId`.
   - Gateway sets `costUnits = 0` — it never calculates cost. It only reports raw token counts.
-  - Billing Engine reads `model_price` (four-tier: cache-hit / cache-miss / cache-write / completion, keyed by `(modelName, channelId)`) and computes `costUnits`.
-- Billing Engine resolves the deduction target from `billingScope`:
-  - `TENANT` → deduct `balance:tenant:{tenantId}`
-  - `USER`   → deduct `balance:user:{userId}`
-- Produce to Kafka; never sync-deduct balance in SSE loop.
-- Billing Engine: Kafka → ConcurrentHashMap aggregate (double buffer swap) → batch Redis Lua deduct → batch ledger write.
-- `billing_ledger` stores all four token dimensions (`prompt_cache_hit_tokens`, `prompt_cache_miss_tokens`, `prompt_cache_write_tokens`, `completion_tokens`) for cache-hit-rate analytics.
-- Events must be idempotent (`eventId` / `requestId`).
+  - Produce to Kafka round-robin (no partition key). Do not couple Producer to Consumer aggregation logic.
+
+### Billing Engine side
+
+**Aggregation key** (`AggregateKey`): `(tenantId, apiKeyId, modelName, channelId, dateHour)`. `dateHour` is UTC hour bucket `"2026-07-06T14"`. `billingScope` is NOT part of the key — it's statically bound to apiKeyId.
+
+**Window accumulator** (`WindowAccumulator`):
+- Four `AtomicLong` fields: `promptCacheHitTokens`, `promptCacheMissTokens`, `promptCacheWriteTokens`, `completionTokens`
+- `AtomicLong requestCount` — merged count per hour-key
+- `Set<String> eventIds` — for idempotency dedup in Redis Lua
+- `volatile long lastFlushTimeMillis` — for time-triggered flush
+
+**Shared accumulator map**: Single `ConcurrentHashMap<AggregateKey, WindowAccumulator>` shared across ALL consumer threads. `AtomicLong.addAndGet` (CAS) merges concurrent events for the same key without locks.
+
+**Double-buffer swap** (the critical mechanism):
+1. On flush trigger, atomically swap: `snapshot = activeMap; activeMap = new ConcurrentHashMap<>()`.
+2. Process snapshot asynchronously — iterate snapshot → snap each accumulator → compute `costUnits` from latest `model_price` cache → batch Redis Lua deduct → batch MySQL INSERT ledger → commit Kafka offset.
+3. Never call `clear()` while iterating — swap prevents data loss from concurrent writes.
+
+**Flush triggers** (any one fires):
+- **Time**: any accumulator's `lastFlushTime` > 5 seconds ago (checked by scheduled thread every 1s)
+- **Size**: `activeMap.size()` ≥ 1000 distinct aggregate keys
+- **Backlog**: pending event count ≥ 10000
+
+**Cost computation** (at flush time, not at consume time):
+```java
+cost = (hitTokens × pricePer1m.hit     / 1_000_000)
+     + (missTokens × pricePer1m.miss   / 1_000_000)
+     + (writeTokens × pricePer1m.write / 1_000_000)
+     + (completionTokens × pricePer1m.completion / 1_000_000);
+```
+Pricing is read from Redis `config:model:price:{modelName}:{channelId}` cache, always using latest price at flush time.
+
+**Batch Redis Lua deduct** (`batch_deduct.lua`):
+- Single Lua script processes one batch per call
+- Four ARGV per row: `{entityType, entityId, amount, eventId}`
+- Idempotency guard: `balance:power:{entityType}:{entityId}:{eventId}` (SETEX 7-day TTL). If key exists → skip deduct.
+- Deducts `balance:{entityType}:{entityId}` atomically.
+
+**Batch MySQL INSERT**: `INSERT INTO billing_ledger (...) VALUES (...), (...), (...)` — one multi-row SQL per flush batch.
+
+**Kafka offset commit**: Only after Redis deduct AND MySQL INSERT both succeed. At-least-once semantics: replay is safe because `balance:power:{eventId}` blocks double-deduction and `ledger_no` UNIQUE prevents double-insert.
+
+**Graceful shutdown**: Pause consumer → flush remaining activeMap → commit offset → close.
+
+**Phase 2 upgrade path**: If GC pressure or allocation rate proves problematic under load testing, replace `ConcurrentHashMap` with Disruptor RingBuffer + object-pooled `AggregateKey` / `WindowAccumulator`. Aggregation and flush logic remain unchanged — only the buffer medium changes.
+
+## Observability & Admin Analytics (Phase 3)
+
+**Data sources (already written, need query APIs only):**
+
+| Table | Written by | Query dimensions |
+|---|---|---|
+| `billing_ledger` | Billing Engine (aggregate flush) | tenant/api_key/model/channel/hour: cost, tokens, cache-hit rate, request count |
+| `request_log` | Billing Engine (batch from Kafka BillingEvent) | tenant/api_key/model/channel/status: TTFB, duration, tokens, HTTP status, failover flag — **Go Gateway 严禁直写** |
+| `failover_event` | Gateway (failoverLoop) | channel/trigger_reason: count, success rate, avg TTFB |
+
+**Admin REST APIs to add:**
+
+```
+GET  /api/stats/tenants/{id}/usage           — token/cost aggregation by model/user/department/channel/date
+GET  /api/stats/tenants/{id}/cache-hit-rate  — prompt cache hit % by model/user/department
+GET  /api/request-logs                       — paginated request audit log
+GET  /api/request-logs/{trace_id}            — single request detail
+GET  /api/failover-events                    — paginated failover audit log
+GET  /api/failover-events/summary            — per-channel failover KPIs
+GET  /api/billing/summary                    — overview: total cost, tokens, requests, active keys, top models/users, daily trend
+```
+
+**Permission model:**
+
+- `SUPER_ADMIN`: cross-tenant query on all endpoints
+- `TENANT_ADMIN`: only their own tenant on stats / request-logs / billing; no access to failover-events
+- All queries are read-only MySQL — no impact on Gateway hot path
+
+**Cache-hit rate formula:**
+```
+cacheHitPct = prompt_cache_hit_tokens / (cacheHit + cacheMiss + cacheWrite) × 100%
+```
+Used to optimize enterprise prompt engineering — low-hit departments get targeted optimization.
+
+**BI Agent integration:**
+These REST APIs become MCP Tools for the Agent (see `AGENT_INTEGRATION_PLAN.md`):
+- `query_cost_breakdown` → `GET /api/stats/{id}/usage`
+- `query_usage_trend` → `GET /api/stats/{id}/usage?group_by=date`
+- `query_budget_status` → `GET /api/billing/summary` + budget config
+- `detect_anomalies` → `GET /api/failover-events/summary` + `GET /api/request-logs` error rate aggregation
+
+No new data collection needed — all three tables are already being written by Gateway and Billing Engine.
 
 ## Code Placement
 

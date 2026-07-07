@@ -23,6 +23,8 @@ import { listModelAccessPolicies } from '@/api/modelAccessPolicies'
 import { listRateLimitPolicies } from '@/api/rateLimitPolicies'
 import { getTenant, getTenantBalance, topUpTenantBalance } from '@/api/tenants'
 import JsonPanel from '@/components/JsonPanel.vue'
+import ApiKeySelect from '@/components/lookup/ApiKeySelect.vue'
+import UserSelect from '@/components/lookup/UserSelect.vue'
 import KeyRevealDialog from '@/components/KeyRevealDialog.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
@@ -37,6 +39,7 @@ import type {
 import {
   ENTITY_STATUS,
   billingScopeOptions,
+  formatBalanceCny,
   formatDateTime,
   modelAccessTierLabel,
   modelAccessTierOptions,
@@ -55,8 +58,9 @@ const loading = ref(false)
 const rateLimitPolicies = ref<RateLimitPolicyResponse[]>([])
 const modelAccessPolicies = ref<ModelAccessPolicyResponse[]>([])
 
-const topUpAmount = ref<number | null>(1000)
-const keyLookupId = ref('')
+const topUpAmount = ref<number | null>(null)
+const balanceLoading = ref(false)
+const keyLookupId = ref<number | null>(null)
 const showKeyDialog = ref(false)
 const plaintextKey = ref('')
 
@@ -147,14 +151,25 @@ async function loadKeys() {
   }
 }
 
+async function loadBalance() {
+  balanceLoading.value = true
+  try {
+    balance.value = await getTenantBalance(tenantId)
+    setDebugData({ tenant: tenant.value, balance: balance.value })
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : '查询余额失败')
+  } finally {
+    balanceLoading.value = false
+  }
+}
+
 async function loadAll() {
   loading.value = true
   try {
     tenant.value = await getTenant(tenantId)
-    balance.value = await getTenantBalance(tenantId)
+    await loadBalance()
     await loadPolicies()
     await loadKeys()
-    setDebugData({ tenant: tenant.value, balance: balance.value })
   } catch (e) {
     message.error(e instanceof Error ? e.message : '加载失败')
   } finally {
@@ -208,12 +223,11 @@ async function handleCreateKey() {
 }
 
 function goToKey() {
-  const id = Number(keyLookupId.value)
-  if (!id) {
-    message.warning('请输入 Key ID')
+  if (!keyLookupId.value) {
+    message.warning('请选择 API Key')
     return
   }
-  router.push(`/keys/${id}`)
+  router.push(`/keys/${keyLookupId.value}`)
 }
 
 onMounted(loadAll)
@@ -240,13 +254,21 @@ onMounted(loadAll)
         </n-descriptions>
       </n-card>
 
-      <n-card title="租户余额">
-        <n-space align="center">
+      <n-card title="租户余额" :loading="balanceLoading">
+        <n-space align="center" wrap>
           <n-statistic label="可用余额 (units)" :value="balance?.balanceUnits ?? 0" />
-          <n-statistic label="冻结" :value="balance?.frozenUnits ?? 0" />
-          <n-input-number v-model:value="topUpAmount" :min="1" placeholder="充值金额" />
+          <n-statistic
+            :label="`约合 ${balance?.currency ?? 'CNY'}`"
+            :value="formatBalanceCny(balance?.balanceUnits)"
+          />
+          <n-statistic label="冻结 (units)" :value="balance?.frozenUnits ?? 0" />
+          <n-input-number v-model:value="topUpAmount" :min="1" placeholder="充值 units" />
           <n-button type="primary" @click="handleTopUp">充值</n-button>
+          <n-button @click="loadBalance">刷新</n-button>
         </n-space>
+        <p v-if="balance?.updatedAt" class="hint">
+          账本更新时间 {{ formatDateTime(balance.updatedAt) }}；可用余额来自 Redis 实时快照。
+        </p>
       </n-card>
 
       <n-card title="创建 Gateway API Key">
@@ -257,8 +279,8 @@ onMounted(loadAll)
           <n-form-item label="计费范围">
             <n-select v-model:value="keyForm.billingScope" :options="billingScopeOptions" style="width: 160px" />
           </n-form-item>
-          <n-form-item v-if="keyForm.billingScope === 'USER'" label="用户 ID">
-            <n-input-number v-model:value="keyForm.userId" :min="1" style="width: 200px" />
+          <n-form-item v-if="keyForm.billingScope === 'USER'" label="计费用户">
+            <UserSelect v-model:value="keyForm.userId" :tenant-id="tenantId" style="width: 280px" />
           </n-form-item>
           <n-form-item label="模型访问层级">
             <n-select
@@ -342,9 +364,9 @@ onMounted(loadAll)
         />
       </n-card>
 
-      <n-card title="按 ID 查询 API Key">
+      <n-card title="按 Key 查询">
         <n-space>
-          <n-input v-model:value="keyLookupId" placeholder="Key ID" style="width: 160px" />
+          <ApiKeySelect v-model:value="keyLookupId" :tenant-id="tenantId" style="width: 320px" />
           <n-button @click="goToKey">查看详情 / 策略绑定</n-button>
         </n-space>
       </n-card>

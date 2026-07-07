@@ -51,8 +51,10 @@ public class ModelPriceServiceImpl implements ModelPriceService {
     @Override
     public ModelPriceResponse create(CreateModelPriceRequest request, AdminUserContext operator) {
         assertSuperAdmin(operator);
-        requireEnabledChannel(request.channelId());
-        ensureModelChannelAvailable(request.modelName(), request.channelId(), null);
+        if (request.channelId() != null) {
+            requireEnabledChannel(request.channelId());
+        }
+        ensureModelPriceUnique(request.modelName(), request.channelId(), null);
 
         ModelPrice modelPrice = new ModelPrice();
         modelPrice.setModelName(request.modelName().trim());
@@ -112,11 +114,11 @@ public class ModelPriceServiceImpl implements ModelPriceService {
         String nextModelName = StringUtils.hasText(request.modelName()) ? request.modelName().trim() : oldModelName;
         Long nextChannelId = request.channelId() != null ? request.channelId() : oldChannelId;
 
-        if (request.channelId() != null) {
-            requireEnabledChannel(request.channelId());
-        }
         if (!Objects.equals(nextModelName, oldModelName) || !Objects.equals(nextChannelId, oldChannelId)) {
-            ensureModelChannelAvailable(nextModelName, nextChannelId, id);
+            if (nextChannelId != null) {
+                requireEnabledChannel(nextChannelId);
+            }
+            ensureModelPriceUnique(nextModelName, nextChannelId, id);
         }
 
         if (StringUtils.hasText(request.modelName())) {
@@ -163,15 +165,22 @@ public class ModelPriceServiceImpl implements ModelPriceService {
         gatewayConfigNotifier.notifyModelPriceChanged(modelPrice.getModelName(), modelPrice.getChannelId());
     }
 
-    private void ensureModelChannelAvailable(String modelName, Long channelId, Long currentId) {
-        ModelPrice existing = modelPriceMapper.selectOne(new LambdaQueryWrapper<ModelPrice>()
-                .eq(ModelPrice::getModelName, modelName.trim())
-                .eq(ModelPrice::getChannelId, channelId));
+    private void ensureModelPriceUnique(String modelName, Long channelId, Long currentId) {
+        LambdaQueryWrapper<ModelPrice> wrapper = new LambdaQueryWrapper<ModelPrice>()
+                .eq(ModelPrice::getModelName, modelName.trim());
+        if (channelId == null) {
+            wrapper.isNull(ModelPrice::getChannelId);
+        } else {
+            wrapper.eq(ModelPrice::getChannelId, channelId);
+        }
+        ModelPrice existing = modelPriceMapper.selectOne(wrapper);
         if (existing != null && !Objects.equals(existing.getId(), currentId)) {
             throw new AdminException(
                     HttpStatus.CONFLICT.value(),
                     "model_price_exists",
-                    "Model price already exists for this model and channel"
+                    channelId == null
+                            ? "Model-level price already exists for this model"
+                            : "Model price already exists for this model and channel"
             );
         }
     }

@@ -27,6 +27,7 @@ type Handler struct {
 	balancePrecheck *balance.Precheck
 	channelRouter   *router.Router
 	sseProxy        *sse.Proxy
+	billingEmitter  *billing.Emitter
 }
 
 func NewHandler(
@@ -36,6 +37,7 @@ func NewHandler(
 	balancePrecheck *balance.Precheck,
 	channelRouter *router.Router,
 	sseProxy *sse.Proxy,
+	billingEmitter *billing.Emitter,
 ) *Handler {
 	if logger == nil {
 		logger = observability.NopLogger()
@@ -47,6 +49,7 @@ func NewHandler(
 		balancePrecheck: balancePrecheck,
 		channelRouter:   channelRouter,
 		sseProxy:        sseProxy,
+		billingEmitter:  billingEmitter,
 	}
 }
 
@@ -297,7 +300,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Upstream streaming request failed")
 			return
 		}
-		h.logBillingEvent(ctx, apiKeyContext, request.Model, stats)
+		h.logBillingEvent(ctx, apiKeyContext, request.Model, request.Stream, route.Provider, stats)
 		return
 	}
 
@@ -315,7 +318,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Upstream request failed")
 		return
 	}
-	h.logBillingEvent(ctx, apiKeyContext, request.Model, stats)
+	h.logBillingEvent(ctx, apiKeyContext, request.Model, request.Stream, route.Provider, stats)
 }
 
 func (request chatCompletionRequest) reservedOutputTokens() *int {
@@ -342,8 +345,8 @@ func (h *Handler) reconcileTPM(ctx context.Context, actualTokens int) {
 	}
 }
 
-func (h *Handler) logBillingEvent(ctx context.Context, apiKey auth.ApiKeyContext, model string, stats *sse.Stats) {
-	event := billing.NewEvent(ctx, apiKey, model, stats)
+func (h *Handler) logBillingEvent(ctx context.Context, apiKey auth.ApiKeyContext, model string, streaming bool, upstreamProvider string, stats *sse.Stats) {
+	event := billing.NewEvent(ctx, apiKey, model, streaming, upstreamProvider, stats)
 	h.logger.Info(ctx, observability.StageBilling, "billing event assembled",
 		slog.String("event_id", event.EventID),
 		slog.String("trace_id", event.TraceID),
@@ -351,13 +354,16 @@ func (h *Handler) logBillingEvent(ctx context.Context, apiKey auth.ApiKeyContext
 		slog.Int64("api_key_id", event.APIKeyID),
 		slog.Int64("tenant_id", event.TenantID),
 		slog.Int64("channel_id", event.ChannelID),
-		slog.String("model", event.Model),
+		slog.String("model", event.ModelName),
 		slog.Int("total_tokens", event.TotalTokens),
 		slog.Int("prompt_cache_hit_tokens", event.PromptCacheHitTokens),
 		slog.Int("prompt_cache_miss_tokens", event.PromptCacheMissTokens),
 		slog.Int("prompt_cache_write_tokens", event.PromptCacheWriteTokens),
 		slog.Bool("failover", event.Failover),
 	)
+	if h.billingEmitter != nil {
+		h.billingEmitter.Emit(ctx, event)
+	}
 }
 
 type openAIErrorResponse struct {

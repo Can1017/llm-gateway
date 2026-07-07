@@ -15,6 +15,7 @@ import {
 import { h, onMounted, reactive, ref } from 'vue'
 import { createModelPrice, listModelPrices, updateModelPrice } from '@/api/modelPrices'
 import JsonPanel from '@/components/JsonPanel.vue'
+import ChannelSelect from '@/components/lookup/ChannelSelect.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { useDebugPanel } from '@/composables/useDebugPanel'
@@ -52,7 +53,7 @@ const form = reactive({
 const columns: DataTableColumns<ModelPriceResponse> = [
   { title: 'ID', key: 'id', width: 70 },
   { title: '模型', key: 'modelName' },
-  { title: '渠道 ID', key: 'channelId', width: 80 },
+  { title: '渠道 ID', key: 'channelId', width: 90, render: (row) => row.channelId ?? '—' },
   { title: 'Miss/1M', key: 'promptPricePer1m', width: 90 },
   { title: 'Hit/1M', key: 'promptPriceCacheHitPer1m', width: 90 },
   { title: 'Write/1M', key: 'promptPriceCacheWritePer1m', width: 90 },
@@ -123,12 +124,15 @@ function openEdit(row: ModelPriceResponse) {
 }
 
 async function submitForm() {
-  if (!form.modelName || !form.channelId) {
-    message.warning('请填写模型名与渠道 ID')
+  if (!form.modelName) {
+    message.warning('请填写模型名')
     return
   }
   try {
-    const payload = { ...form, channelId: form.channelId! }
+    const payload = {
+      ...form,
+      channelId: form.channelId ?? undefined,
+    }
     if (editing.value) {
       const data = await updateModelPrice(editing.value.id, payload)
       setDebugData(data)
@@ -158,7 +162,7 @@ onMounted(loadData)
 
     <n-space style="margin-bottom: 12px">
       <n-input v-model:value="filters.modelName" placeholder="模型名" clearable style="width: 160px" />
-      <n-input-number v-model:value="filters.channelId" placeholder="渠道 ID" clearable style="width: 140px" />
+      <ChannelSelect v-model:value="filters.channelId" placeholder="选择渠道" style="width: 220px" />
       <n-select v-model:value="filters.status" :options="statusOptions" placeholder="状态" clearable style="width: 120px" />
       <n-button @click="() => { filters.pageNo = 1; loadData() }">查询</n-button>
     </n-space>
@@ -174,7 +178,12 @@ onMounted(loadData)
     <n-modal v-model:show="showModal" preset="card" :title="editing ? '编辑定价' : '新建定价'" style="width: 520px">
       <n-form :model="form" label-placement="left" label-width="150">
         <n-form-item label="模型名" required><n-input v-model:value="form.modelName" /></n-form-item>
-        <n-form-item label="渠道 ID" required><n-input-number v-model:value="form.channelId" :min="1" style="width: 100%" /></n-form-item>
+        <n-form-item label="渠道">
+          <ChannelSelect
+            v-model:value="form.channelId"
+            placeholder="能力模型留空"
+          />
+        </n-form-item>
         <n-form-item label="Prompt Miss/1M"><n-input-number v-model:value="form.promptPricePer1m" :min="0" style="width: 100%" /></n-form-item>
         <n-form-item label="Cache Hit/1M"><n-input-number v-model:value="form.promptPriceCacheHitPer1m" :min="0" style="width: 100%" /></n-form-item>
         <n-form-item label="Cache Write/1M"><n-input-number v-model:value="form.promptPriceCacheWritePer1m" :min="0" style="width: 100%" /></n-form-item>

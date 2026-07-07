@@ -51,6 +51,12 @@ export interface BalanceTopUpRequest {
   amountUnits: number
 }
 
+export interface LookupOption {
+  id: number
+  label: string
+  description: string | null
+}
+
 export interface ApiKeyResponse {
   id: number
   tenantId: number
@@ -315,7 +321,7 @@ export interface UpdateCapabilityModelRequest {
 export interface ModelPriceResponse {
   id: number
   modelName: string
-  channelId: number
+  channelId: number | null
   promptPricePer1m: number
   promptPriceCacheHitPer1m: number
   promptPriceCacheWritePer1m: number
@@ -328,7 +334,7 @@ export interface ModelPriceResponse {
 
 export interface CreateModelPriceRequest {
   modelName: string
-  channelId: number
+  channelId?: number | null
   promptPricePer1m: number
   promptPriceCacheHitPer1m: number
   promptPriceCacheWritePer1m: number
@@ -432,4 +438,76 @@ export interface UpdateModelAccessPolicyRequest {
   allowedModels?: string[]
   deniedModels?: string[]
   isEnabled?: number
+}
+
+export interface UsageStatsItemResponse {
+  dimensionKey: string
+  dimensionLabel: string
+  totalTokens: number
+  costUnits: number
+  costCny: number
+  requests: number
+}
+
+export interface CacheHitRateItemResponse {
+  dimensionKey: string
+  dimensionLabel: string
+  cacheHitPct: number
+  totalPromptTokens: number
+  cacheHitTokens: number
+  cacheMissTokens: number
+  cacheWriteTokens: number
+}
+
+export interface RequestLogTokens {
+  prompt: number
+  completion: number
+  total: number
+}
+
+export interface RequestLogResponse {
+  traceId: string
+  apiKeyId: number | null
+  apiKeyPrefix: string | null
+  modelName: string | null
+  channelId: number | null
+  channelName: string | null
+  provider: string | null
+  streaming: boolean
+  failover: boolean
+  tokens: RequestLogTokens
+  httpStatus: number | null
+  errorCode: string | null
+  ttfbMs: number | null
+  durationMs: number | null
+  createdAt: string
+}
+
+export interface BillingSummaryModelItem {
+  modelName: string
+  costCny: number
+  sharePct: number
+}
+
+export interface BillingSummaryUserItem {
+  userId: number | null
+  displayName: string
+  costCny: number
+  sharePct: number
+}
+
+export interface BillingSummaryDailyTrendItem {
+  date: string
+  costCny: number
+  tokens: number
+}
+
+export interface BillingSummaryResponse {
+  totalCostCny: number
+  totalTokens: number
+  totalRequests: number
+  activeKeys: number
+  topModels: BillingSummaryModelItem[]
+  topUsers: BillingSummaryUserItem[]
+  dailyCostTrend: BillingSummaryDailyTrendItem[]
 }

@@ -5,7 +5,6 @@ import {
   NForm,
   NFormItem,
   NInput,
-  NInputNumber,
   NModal,
   NSelect,
   NSpace,
@@ -16,6 +15,7 @@ import {
 import { h, onMounted, reactive, ref } from 'vue'
 import { createAdminUser, deleteAdminUser, listAdminUsers, updateAdminUser } from '@/api/adminUsers'
 import JsonPanel from '@/components/JsonPanel.vue'
+import TenantSelect from '@/components/lookup/TenantSelect.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { useDebugPanel } from '@/composables/useDebugPanel'
@@ -189,8 +189,8 @@ onMounted(loadData)
         <n-form-item label="角色">
           <n-select v-model:value="form.role" :options="adminRoleOptions" />
         </n-form-item>
-        <n-form-item v-if="form.role === 'TENANT_ADMIN'" label="租户 ID">
-          <n-input-number v-model:value="form.tenantId" :min="1" style="width: 100%" />
+        <n-form-item v-if="form.role === 'TENANT_ADMIN'" label="租户" required>
+          <TenantSelect v-model:value="form.tenantId" :clearable="false" />
         </n-form-item>
         <n-form-item v-if="editing" label="状态">
           <n-select v-model:value="form.status" :options="entityStatusNameOptions" />

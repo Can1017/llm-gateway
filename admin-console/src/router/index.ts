@@ -31,6 +31,30 @@ const router = createRouter({
           meta: { title: '首页' },
         },
         {
+          path: 'usage-stats',
+          name: 'usage-stats',
+          component: () => import('@/views/UsageStatsView.vue'),
+          meta: { roles: ['SUPER_ADMIN', 'TENANT_ADMIN'], title: '用量统计' },
+        },
+        {
+          path: 'cache-hit-rate',
+          name: 'cache-hit-rate',
+          component: () => import('@/views/CacheHitRateView.vue'),
+          meta: { roles: ['SUPER_ADMIN', 'TENANT_ADMIN'], title: '缓存命中率' },
+        },
+        {
+          path: 'request-logs',
+          name: 'request-logs',
+          component: () => import('@/views/RequestLogsView.vue'),
+          meta: { roles: ['SUPER_ADMIN', 'TENANT_ADMIN'], title: '请求日志' },
+        },
+        {
+          path: 'billing-summary',
+          name: 'billing-summary',
+          component: () => import('@/views/BillingSummaryView.vue'),
+          meta: { roles: ['SUPER_ADMIN', 'TENANT_ADMIN'], title: '计费大盘' },
+        },
+        {
           path: 'tenants',
           name: 'tenants',
           component: () => import('@/views/TenantsView.vue'),

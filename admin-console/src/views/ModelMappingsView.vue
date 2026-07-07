@@ -21,6 +21,8 @@ import {
   updateModelMapping,
 } from '@/api/modelMappings'
 import JsonPanel from '@/components/JsonPanel.vue'
+import ChannelSelect from '@/components/lookup/ChannelSelect.vue'
+import TenantSelect from '@/components/lookup/TenantSelect.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { useDebugPanel } from '@/composables/useDebugPanel'
@@ -192,7 +194,7 @@ onMounted(loadData)
     <n-space style="margin-bottom: 12px">
       <n-input v-model:value="filters.gatewayModelName" placeholder="Gateway 模型名" clearable style="width: 180px" />
       <n-select v-model:value="filters.modelType" :options="modelTypeOptions" placeholder="模型类型" clearable style="width: 160px" />
-      <n-input-number v-model:value="filters.channelId" placeholder="渠道 ID" clearable style="width: 140px" />
+      <ChannelSelect v-model:value="filters.channelId" placeholder="选择渠道" style="width: 220px" />
       <n-select v-model:value="filters.status" :options="statusOptions" placeholder="状态" clearable style="width: 120px" />
       <n-button @click="() => { filters.pageNo = 1; loadData() }">查询</n-button>
     </n-space>
@@ -207,9 +209,9 @@ onMounted(loadData)
 
     <n-modal v-model:show="showModal" preset="card" :title="editing ? '编辑映射' : '新建映射'" style="width: 520px">
       <n-form :model="form" label-placement="left" label-width="120">
-        <n-form-item label="租户 ID"><n-input-number v-model:value="form.tenantId" :min="1" style="width: 100%" /></n-form-item>
+        <n-form-item label="租户"><TenantSelect v-model:value="form.tenantId" placeholder="留空为全局" /></n-form-item>
         <n-form-item label="Gateway 模型" required><n-input v-model:value="form.gatewayModelName" /></n-form-item>
-        <n-form-item label="渠道 ID" required><n-input-number v-model:value="form.channelId" :min="1" style="width: 100%" /></n-form-item>
+        <n-form-item label="渠道" required><ChannelSelect v-model:value="form.channelId" :clearable="false" /></n-form-item>
         <n-form-item label="上游模型" required><n-input v-model:value="form.upstreamModelName" /></n-form-item>
         <n-form-item label="权重"><n-input-number v-model:value="form.weight" :min="1" style="width: 100%" /></n-form-item>
         <n-form-item label="Canary %"><n-input-number v-model:value="form.canaryPercent" :min="0" :max="100" style="width: 100%" /></n-form-item>

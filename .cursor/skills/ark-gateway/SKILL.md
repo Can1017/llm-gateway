@@ -71,7 +71,7 @@ Auth → RateLimit → BalancePrecheck → Router/Canary → CircuitBreaker → 
 - Flow: close current upstream → pick next CLOSED channel → re-probe → then start client SSE.
 - Do **not** retry same upstream with full timeout again.
 - Do **not** promise mid-stream seamless resume in Alpha (content already sent is irreversible).
-- Log failover to console + `failover_events`; annotate `request_logs` with `upstream_source` and `failover`.
+- Log failover to console + `failover_events`; carry `failover` in Kafka BillingEvent for Billing Engine to persist `request_log`.
 
 ### Circuit breaker
 

@@ -239,7 +239,8 @@ CREATE TABLE IF NOT EXISTS `model_mapping` (
 CREATE TABLE IF NOT EXISTS `model_price` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
   `model_name` VARCHAR(128) NOT NULL COMMENT 'Gateway model name used for internal settlement',
-  `channel_id` BIGINT NOT NULL COMMENT 'Upstream channel id for channel-scoped pricing',
+  `channel_id` BIGINT NULL COMMENT 'Optional; NULL = capability model-level pricing',
+  `channel_scope_key` BIGINT GENERATED ALWAYS AS (IFNULL(`channel_id`, 0)) STORED,
   `prompt_price_per_1m` BIGINT NOT NULL DEFAULT 0 COMMENT 'Cache-miss prompt token price per 1M tokens',
   `prompt_price_cache_hit_per_1m` BIGINT NOT NULL DEFAULT 0 COMMENT 'Cache-hit prompt token price per 1M tokens',
   `prompt_price_cache_write_per_1m` BIGINT NOT NULL DEFAULT 0 COMMENT 'Cache-write prompt token price per 1M tokens',
@@ -249,7 +250,7 @@ CREATE TABLE IF NOT EXISTS `model_price` (
   `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`id`),
-  UNIQUE KEY `uk_model_price_model_channel` (`model_name`, `channel_id`),
+  UNIQUE KEY `uk_model_price_model_scope` (`model_name`, `channel_scope_key`),
   KEY `idx_model_price_channel` (`channel_id`, `status`),
   KEY `idx_model_price_status` (`status`),
   CONSTRAINT `fk_model_price_channel` FOREIGN KEY (`channel_id`) REFERENCES `channel` (`id`)
@@ -360,6 +361,9 @@ CREATE TABLE IF NOT EXISTS `billing_ledger` (
   `prompt_tokens` BIGINT NOT NULL DEFAULT 0,
   `completion_tokens` BIGINT NOT NULL DEFAULT 0,
   `total_tokens` BIGINT NOT NULL DEFAULT 0,
+  `prompt_cache_hit_tokens` BIGINT NOT NULL DEFAULT 0 COMMENT 'Cache-hit prompt tokens',
+  `prompt_cache_miss_tokens` BIGINT NOT NULL DEFAULT 0 COMMENT 'Cache-miss prompt tokens',
+  `prompt_cache_write_tokens` BIGINT NOT NULL DEFAULT 0 COMMENT 'Cache-write prompt tokens',
   `request_count` BIGINT NOT NULL DEFAULT 1,
   `cost_units` BIGINT NOT NULL DEFAULT 0 COMMENT 'Deducted cost in 1/100000 CNY units',
   `balance_entity_type` VARCHAR(16) NOT NULL DEFAULT 'TENANT',
@@ -522,7 +526,8 @@ INSERT INTO `model_price` (
 VALUES
   (1, 'gpt-4', 1, 4000000, 2000000, 5000000, 12000000, 'CNY', 1),
   (2, 'gpt-4', 2, 3500000, 1500000, 4000000, 10000000, 'CNY', 1),
-  (3, 'deepseek-chat', 2, 1000000, 0, 1000000, 2000000, 'CNY', 1)
+  (3, 'deepseek-chat', 2, 1000000, 0, 1000000, 2000000, 'CNY', 1),
+  (4, 'text-budget', NULL, 500000, 0, 500000, 1000000, 'CNY', 1)
 ON DUPLICATE KEY UPDATE
   `channel_id` = VALUES(`channel_id`),
   `prompt_price_per_1m` = VALUES(`prompt_price_per_1m`),

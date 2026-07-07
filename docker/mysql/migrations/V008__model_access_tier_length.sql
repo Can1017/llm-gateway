@@ -1,0 +1,5 @@
+-- NAMED_AND_CAPABILITY is 21 chars; VARCHAR(16) truncates inserts.
+
+ALTER TABLE `api_key`
+  MODIFY COLUMN `model_access_tier` VARCHAR(32) NOT NULL DEFAULT 'CAPABILITY_ONLY'
+    COMMENT 'NAMED_AND_CAPABILITY (privileged), CAPABILITY_ONLY (standard)';
