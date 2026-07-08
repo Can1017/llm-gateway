@@ -1,0 +1,458 @@
+[
+  {
+    "index": 21,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-21-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "25.5011ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 28,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-28-1783497539660893700",
+    "startedAt": "2026-07-08T07:58:59.6608937Z",
+    "duration": "22.3155ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 71,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-71-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "21.1957ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 88,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-88-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "23.3878ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 92,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-92-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "23.3878ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 112,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-112-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "22.3217ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 114,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-114-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "23.3767ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 118,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-118-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "24.449ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 126,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-126-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "22.2914ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 127,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-127-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "14.682ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 129,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-129-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "37.294ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 133,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-133-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "20.6667ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 144,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-144-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "24.449ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 148,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-148-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "24.449ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 151,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-151-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "24.449ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 153,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-153-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "23.3767ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 155,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-155-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "24.449ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 157,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-157-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "23.3878ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 158,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-158-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "14.7167ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 163,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-163-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "23.3878ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 176,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-176-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "21.1957ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 179,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-179-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "24.449ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 187,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-187-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "23.3767ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 188,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-188-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "23.3878ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 202,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-202-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "19.596ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 219,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-219-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "24.449ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 220,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-220-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "16.8396ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 226,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-226-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "39.2685ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 233,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-233-1783497539661941500",
+    "startedAt": "2026-07-08T07:58:59.6619415Z",
+    "duration": "39.4292ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 234,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-234-1783497539661941500",
+    "startedAt": "2026-07-08T07:58:59.6619415Z",
+    "duration": "23.3878ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 251,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-251-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "23.9214ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 254,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-254-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "25.5011ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 259,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-259-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "22.8627ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 267,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-267-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "24.449ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 272,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-272-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "22.3155ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 306,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-306-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "23.3767ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 307,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-307-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "23.9214ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 329,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-329-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "23.3878ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 330,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-330-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "15.763ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 338,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-338-1783497539660893700",
+    "startedAt": "2026-07-08T07:58:59.6608937Z",
+    "duration": "23.9214ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 351,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-351-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "24.449ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 353,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-353-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "21.2474ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 360,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-360-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "24.449ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 370,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-370-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "29.2747ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 386,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-386-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "17.9053ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 389,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-389-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "24.9751ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 400,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-400-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "20.1234ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 417,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-417-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "22.284ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 426,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-426-1783497539661415600",
+    "startedAt": "2026-07-08T07:58:59.6614156Z",
+    "duration": "22.284ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 453,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-453-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "23.3878ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 457,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-457-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "23.9028ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 460,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-460-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "24.449ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 467,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-467-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "22.3155ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 472,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-472-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "24.9954ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 478,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-478-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "24.9751ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 479,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-479-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "24.449ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  },
+  {
+    "index": 482,
+    "statusCode": 0,
+    "sessionId": "sse-loadtest-482-1783497539662482600",
+    "startedAt": "2026-07-08T07:58:59.6624826Z",
+    "duration": "24.449ms",
+    "error": "Post \"http://127.0.0.1:8080/v1/chat/completions\": dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it."
+  }
+]

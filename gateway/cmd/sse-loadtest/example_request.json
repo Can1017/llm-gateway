@@ -5,13 +5,13 @@
       "role": "system"
     },
     {
-      "content": "介绍一下大语言模型",
+      "content": "简单介绍一下大语言模型",
       "role": "user"
     }
   ],
-  "model": "deepseek-v4-flash",
+  "model": "deepseek-flash",
   "thinking": {
-    "type": "disabled"
+    "type": "enabled"
   },
   "max_tokens": 2048,
   "response_format": {

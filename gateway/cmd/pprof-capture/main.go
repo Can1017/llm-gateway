@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -44,6 +45,7 @@ func main() {
 	agentID := flag.String("agent-id", "sse-loadtest", "X-Agent-Id header")
 	sessionPrefix := flag.String("session-prefix", "sse-loadtest", "X-Session-Id prefix")
 	jsonOut := flag.String("json-out", "", "Optional load test JSON report path")
+	failuresOut := flag.String("failures-out", "", "Optional path to write failed request details (JSON); defaults to {out}/failures.json when failures occur")
 	flag.Parse()
 
 	if strings.TrimSpace(*apiKey) == "" {
@@ -94,6 +96,21 @@ func main() {
 			if err := loadtest.PrintJSONReport(file, summary); err != nil {
 				return err
 			}
+		}
+		if summary.Failed > 0 {
+			failuresPath := strings.TrimSpace(*failuresOut)
+			if failuresPath == "" {
+				failuresPath = filepath.Join(strings.TrimSpace(*outDir), "failures.json")
+			}
+			file, err := os.Create(failuresPath)
+			if err != nil {
+				return err
+			}
+			defer file.Close()
+			if err := loadtest.WriteFailuresReport(file, summary); err != nil {
+				return err
+			}
+			fmt.Printf("Failed request details written to %s\n", failuresPath)
 		}
 		if summary.Failed > 0 {
 			return fmt.Errorf("load test had %d failures", summary.Failed)

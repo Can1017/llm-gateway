@@ -30,6 +30,9 @@ type RequestOutcome struct {
 	OK         bool
 	StatusCode int
 	Error      string
+	TraceID    string
+	SessionID  string
+	StartedAt  time.Time
 	TTFB       time.Duration
 	Duration   time.Duration
 	Bytes      int64
@@ -117,7 +120,12 @@ func Run(ctx context.Context, cfg Config) Summary {
 }
 
 func runOne(ctx context.Context, client *http.Client, cfg Config, index int) RequestOutcome {
-	outcome := RequestOutcome{Index: index}
+	startedAt := time.Now()
+	outcome := RequestOutcome{
+		Index:     index,
+		StartedAt: startedAt,
+		SessionID: fmt.Sprintf("%s-%d-%d", cfg.SessionPrefix, index, startedAt.UnixNano()),
+	}
 	body := append([]byte(nil), cfg.Body...)
 
 	reqCtx, cancel := context.WithTimeout(ctx, cfg.RequestTimeout)
@@ -137,7 +145,7 @@ func runOne(ctx context.Context, client *http.Client, cfg Config, index int) Req
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("X-Agent-Id", cfg.AgentID)
-	req.Header.Set("X-Session-Id", fmt.Sprintf("%s-%d-%d", cfg.SessionPrefix, index, time.Now().UnixNano()))
+	req.Header.Set("X-Session-Id", outcome.SessionID)
 
 	start := time.Now()
 	resp, err := client.Do(req)
@@ -148,6 +156,7 @@ func runOne(ctx context.Context, client *http.Client, cfg Config, index int) Req
 	}
 	defer resp.Body.Close()
 
+	outcome.TraceID = strings.TrimSpace(resp.Header.Get("X-Trace-Id"))
 	outcome.StatusCode = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))

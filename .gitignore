@@ -29,3 +29,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Load test artifacts
+gateway/loadtest-results/

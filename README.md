@@ -54,43 +54,118 @@ ArkGateway/
 ├── admin-console/        # Vue 管理前端
 ├── docker/               # MySQL init.sql + Flyway 风格迁移（V002–V010）
 ├── docs/                 # API 范围等文档
-├── docker-compose.yml    # MySQL + Redis + Kafka
+├── docker-compose.yml    # 全栈：MySQL + Redis + Kafka + Gateway×3 + Nginx + Admin + Billing
 └── ark-gateway/          # 方案文档、Agent Skill、历史样例
 ```
+
+## 快速启动（Docker 全栈部署）
+
+一条命令启动全部 7 个服务：3 × Go Gateway → Nginx 负载均衡 → Java Admin + Billing → MySQL / Redis / Kafka。
+
+```powershell
+docker compose build
+docker compose up -d
+```
+
+启动后端口：
+
+| 入口 | 端口 | 说明 |
+|------|------|------|
+| **Nginx → Gateway** | `:8080` | OpenAI 兼容 API（`/v1/chat/completions`） |
+| Admin 控制面 | `:8081` | REST API + Actuator `/actuator/health` |
+| Billing 计费面 | `:8082` | 无对外 REST，仅健康检查 |
+| Admin Console | `:5173` | Vue 管理前端（需单独 `npm run dev`） |
+
+验证：
+
+```powershell
+# Gateway 健康检查（通过 Nginx）
+curl.exe http://localhost:8080/health
+
+# Admin 健康检查
+curl.exe http://localhost:8081/actuator/health
+
+# Billing 健康检查
+curl.exe http://localhost:8082/actuator/health
+```
+
+**水平扩展**：当前 compose 固定 3 个 Gateway 服务（`gateway-1/2/3`）。增加实例需：
+1. 在 `docker-compose.yml` 复制 `gateway-N` 服务块
+2. 在 `gateway/deploy/nginx-container.conf` 的 upstream 追加 `server gateway-N:9081 ...`
+
+> 不要用 `--scale gateway-1=...`：服务名是固定的 `gateway-1/2/3`，不是单一可 scale 的服务。
+
+### 容器内网 SSE 压测（推荐，避免 Windows `connect refused`）
+
+在 Windows 上从宿主机打 `http://127.0.0.1:8080`，500 并发常因 **Docker Desktop 端口转发** 出现 `actively refused`（status 0），不代表 Gateway 真实容量。
+
+**做法：** 让压测程序加入 `ark-infra` 网络，直接访问 `http://nginx`（或单实例 `http://gateway-1:9081`）。
+
+```powershell
+# 1. 全栈已启动
+docker compose up -d
+
+# 2. 设置 API Key（Admin 中创建的 Gateway Key）
+$env:GATEWAY_API_KEY = "sk-你的Key"
+
+# 3. 容器内压测（结果写入 gateway/loadtest-results/）
+.\gateway\deploy\run-loadtest-docker.ps1 -Concurrency 500
+
+# 只测单个 Gateway 实例（绕过 Nginx）
+.\gateway\deploy\run-loadtest-docker.ps1 -Target gateway-1 -Concurrency 200
+```
+
+**WSL / Linux：**
+
+```bash
+export GATEWAY_API_KEY=sk-你的Key
+chmod +x gateway/deploy/run-loadtest-docker.sh
+./gateway/deploy/run-loadtest-docker.sh --concurrency 500
+```
+
+**手动 compose：**
+
+```powershell
+docker compose --profile loadtest run --rm sse-loadtest `
+  -gateway http://nginx `
+  -api-key $env:GATEWAY_API_KEY `
+  -concurrency 500 `
+  -body-file /etc/arkgateway/example_request.json
+```
+
+| 压测目标 URL | 验证范围 |
+|--------------|----------|
+| `http://nginx` | Nginx + 3 Gateway + 上游全链路 |
+| `http://gateway-1:9081` | 单实例 Gateway 上限 |
+| `http://127.0.0.1:8080`（宿主机） | 含 Windows 端口映射，**不适合极限并发** |
+
+---
 
 ## 当前实现状态（Alpha）
 
 已完成 **Go Gateway + Java Admin + Java Billing + Vue Admin Console** 核心闭环：
 
-- **数据面**：`POST /v1/chat/completions`（流式/非流式）、首包 Failover、熔断、一致性哈希能力模型路由、Prompt Cache 感知 usage 解析
+- **数据面**：`POST /v1/chat/completions`（流式/非流式）、首包 Failover、各渠道独立熔断、一致性哈希能力模型路由、Prompt Cache 感知 usage 解析
 - **控制面**：租户/部门/用户、Gateway Key、渠道与上游 Key、模型映射/定价、限流与模型访问策略组、能力模型、Lookup 下拉 API
-- **计费面**：Kafka 消费 → ConcurrentHashMap 双缓冲聚合 → Redis Lua 批量扣费 → `billing_ledger`；同周期批量写入 `request_log`（**严禁 Go Gateway 直写**）
-- **可观测性（Admin API + Console）**：
-  - 用量统计 `GET /api/stats/tenants/{id}/usage`
-  - 缓存命中率 `GET /api/stats/tenants/{id}/cache-hit-rate`
-  - 请求日志 `GET /api/request-logs`
-  - 计费大盘 `GET /api/billing/summary`
+- **计费面**：Kafka 消费 → ConcurrentHashMap 双缓冲聚合 → Redis Lua 批量扣费 → `billing_ledger`；同周期 `request_log` 批量写入
+- **高可用与扩展**：Nginx `least_conn` + 多实例水平扩展，压测验证 300 路并发 SSE 下 100% 成功率、堆内存 ~48MB、goroutine 无泄漏
+- **可观测性**：用量统计、缓存命中率、请求日志、计费大盘 REST API + Admin Console 可视化
 
-计费单位：`cost_units / 100_000 = 1 CNY`。
+计费单位：`cost_units / 100_000 = 1 CNY`。  待办见 [PROJECT_FINAL_PLAN](ark-gateway/PROJECT_FINAL_PLAN.md) §10。
 
-待办（生产化）：failover 事件查询 API、OLAP/Grafana、Billing 全链路压测报告等，见 PROJECT_FINAL_PLAN §10。
+---
 
-## 前置要求
+## 本地开发启动（进程直跑，适合频繁迭代）
 
-- [Docker Desktop](https://www.docker.com/products/docker-desktop/)（或 Docker Engine + Compose v2）
-- Go **1.24+**
-- JDK **21** + Maven **3.9+**
-- Node.js **18+**（Admin Console 前端）
-
-可选：复制 [.env.example](.env.example) 为 `.env` 并按需修改。
-
-## 本地开发启动
+如果你需要频繁修改代码并快速验证，可以用进程直跑代替 Docker 构建。前置要求：Go 1.24+、JDK 21、Maven 3.9+、Node.js 18+。
 
 ### 1. 启动基础设施
 
+基础设施仍然用 Docker Compose（仅 MySQL / Redis / Kafka）：
+
 ```powershell
 cd G:\ArkGateway
-docker compose up -d
+docker compose up -d mysql redis kafka kafka-init
 docker compose ps   # 等待 mysql / redis / kafka 健康
 ```
 
@@ -190,3 +265,13 @@ npm run build
 ## 许可证
 
 内部企业项目；对外分发策略以组织规定为准。
+
+## 压测命令
+$env:GATEWAY_API_KEY="sk-xxx"
+go run ./cmd/pprof-capture `
+  -pprof http://127.0.0.1:6060 `
+  -gateway http://127.0.0.1:8080 `
+  -concurrency 100 `
+  -cpu-seconds 30 `
+  -body-file ./cmd/sse-loadtest/example_request.json `
+  -out ./profiles

@@ -93,6 +93,205 @@ services:
           --topic ${KAFKA_BILLING_TOPIC:-ark.billing.events} --partitions 3 --replication-factor 1
         echo "Kafka topic ${KAFKA_BILLING_TOPIC:-ark.billing.events} ready"
 
+  # ============================================================
+  # 应用服务
+  # ============================================================
+
+  # --- Go Edge Gateway（3 实例 + Nginx least_conn） ---
+
+  gateway-1:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    container_name: ark-gateway-1
+    restart: unless-stopped
+    networks:
+      - ark-infra
+    environment:
+      GATEWAY_ADDR: ":9081"
+      GATEWAY_PPROF_ADDR: ":6061"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      KAFKA_BILLING_TOPIC: "ark.billing.events"
+    depends_on:
+      redis:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9081/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  gateway-2:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    container_name: ark-gateway-2
+    restart: unless-stopped
+    networks:
+      - ark-infra
+    environment:
+      GATEWAY_ADDR: ":9081"
+      GATEWAY_PPROF_ADDR: ":6061"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      KAFKA_BILLING_TOPIC: "ark.billing.events"
+    depends_on:
+      redis:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9081/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  gateway-3:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    container_name: ark-gateway-3
+    restart: unless-stopped
+    networks:
+      - ark-infra
+    environment:
+      GATEWAY_ADDR: ":9081"
+      GATEWAY_PPROF_ADDR: ":6061"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      KAFKA_BILLING_TOPIC: "ark.billing.events"
+    depends_on:
+      redis:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9081/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  # --- Nginx 反向代理 ---
+
+  nginx:
+    image: nginx:alpine
+    container_name: ark-nginx
+    restart: unless-stopped
+    networks:
+      - ark-infra
+    ports:
+      - "${NGINX_PORT:-8080}:80"
+    volumes:
+      - ./gateway/deploy/nginx-container.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      gateway-1:
+        condition: service_healthy
+      gateway-2:
+        condition: service_healthy
+      gateway-3:
+        condition: service_healthy
+
+  # --- Java Control Admin ---
+
+  admin:
+    build:
+      context: .
+      dockerfile: admin/Dockerfile
+    container_name: ark-admin
+    restart: unless-stopped
+    networks:
+      - ark-infra
+    ports:
+      - "${ADMIN_PORT:-8081}:8081"
+    environment:
+      ADMIN_PORT: "8081"
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DATABASE: ark_gateway
+      MYSQL_USER: ark
+      MYSQL_PASSWORD: ark123
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8081/actuator/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  # --- Java Billing Engine ---
+
+  billing:
+    build:
+      context: .
+      dockerfile: billing/Dockerfile
+    container_name: ark-billing
+    restart: unless-stopped
+    networks:
+      - ark-infra
+    ports:
+      - "${BILLING_PORT:-8082}:8082"
+    environment:
+      BILLING_PORT: "8082"
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DATABASE: ark_gateway
+      MYSQL_USER: ark
+      MYSQL_PASSWORD: ark123
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      KAFKA_CONSUMER_GROUP: ark-billing
+      KAFKA_BILLING_TOPIC: "ark.billing.events"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8082/actuator/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  # --- SSE 压测（容器内网，绕过宿主机 :8080 端口转发瓶颈）---
+  # 用法: docker compose --profile loadtest run --rm sse-loadtest -api-key sk-xxx -concurrency 500
+  # 或:   .\gateway\deploy\run-loadtest-docker.ps1
+
+  sse-loadtest:
+    profiles: ["loadtest"]
+    build:
+      context: ./gateway
+      dockerfile: cmd/sse-loadtest/Dockerfile
+    networks:
+      - ark-infra
+    environment:
+      GATEWAY_URL: http://nginx
+    depends_on:
+      nginx:
+        condition: service_started
+      gateway-1:
+        condition: service_healthy
+      gateway-2:
+        condition: service_healthy
+      gateway-3:
+        condition: service_healthy
+
 networks:
   ark-infra:
     name: ark-infra

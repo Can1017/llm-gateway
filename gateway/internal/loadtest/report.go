@@ -41,6 +41,7 @@ func PrintReport(w io.Writer, summary Summary) {
 				fmt.Fprintf(w, "  [%d] %s\n", count, truncate(msg, 160))
 			}
 		}
+		printFailedRequests(w, summary)
 	}
 
 	okOutcomes := make([]RequestOutcome, 0, summary.Success)
@@ -70,18 +71,19 @@ func PrintReport(w io.Writer, summary Summary) {
 // PrintJSONReport writes machine-readable results.
 func PrintJSONReport(w io.Writer, summary Summary) error {
 	type jsonReport struct {
-		GatewayURL      string         `json:"gatewayUrl"`
-		Concurrency     int            `json:"concurrency"`
-		RequestTimeout  string         `json:"requestTimeout"`
-		WallElapsed     string         `json:"wallElapsed"`
-		Success         int            `json:"success"`
-		Failed          int            `json:"failed"`
-		SuccessRatePct  float64        `json:"successRatePct"`
-		ThroughputRPS   float64        `json:"throughputRps"`
-		StatusHistogram map[int]int    `json:"statusHistogram,omitempty"`
-		ErrorSamples    map[string]int `json:"errorSamples,omitempty"`
-		TTFB            latencyStats   `json:"ttfb,omitempty"`
-		StreamDuration  latencyStats   `json:"streamDuration,omitempty"`
+		GatewayURL      string                `json:"gatewayUrl"`
+		Concurrency     int                   `json:"concurrency"`
+		RequestTimeout  string                `json:"requestTimeout"`
+		WallElapsed     string                `json:"wallElapsed"`
+		Success         int                   `json:"success"`
+		Failed          int                   `json:"failed"`
+		SuccessRatePct  float64               `json:"successRatePct"`
+		ThroughputRPS   float64               `json:"throughputRps"`
+		StatusHistogram map[int]int           `json:"statusHistogram,omitempty"`
+		ErrorSamples    map[string]int        `json:"errorSamples,omitempty"`
+		FailedRequests  []failedRequestRecord `json:"failedRequests,omitempty"`
+		TTFB            latencyStats          `json:"ttfb,omitempty"`
+		StreamDuration  latencyStats          `json:"streamDuration,omitempty"`
 	}
 
 	elapsed := summary.FinishedAt.Sub(summary.StartedAt)
@@ -113,6 +115,7 @@ func PrintJSONReport(w io.Writer, summary Summary) error {
 		ThroughputRPS:   throughput,
 		StatusHistogram: summary.StatusHistogram,
 		ErrorSamples:    summary.ErrorSamples,
+		FailedRequests:  toFailedRequests(summary),
 	}
 	if len(okOutcomes) > 0 {
 		out.TTFB = toLatencyStats(durations(okOutcomes, func(o RequestOutcome) time.Duration { return o.TTFB }))
@@ -124,6 +127,69 @@ func PrintJSONReport(w io.Writer, summary Summary) error {
 	return enc.Encode(out)
 }
 
+// WriteFailuresReport writes only failed requests for post-run correlation.
+func WriteFailuresReport(w io.Writer, summary Summary) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(toFailedRequests(summary))
+}
+
+func printFailedRequests(w io.Writer, summary Summary) {
+	failures := collectFailedOutcomes(summary)
+	if len(failures) == 0 {
+		return
+	}
+	sort.Slice(failures, func(i, j int) bool { return failures[i].Index < failures[j].Index })
+
+	fmt.Fprintf(w, "\nFailed requests (use traceId in Gateway logs / Admin request-logs):\n")
+	for _, outcome := range failures {
+		trace := outcome.TraceID
+		if trace == "" {
+			trace = "-"
+		}
+		fmt.Fprintf(w,
+			"  [worker=%d] HTTP %d traceId=%s sessionId=%s duration=%s\n    %s\n",
+			outcome.Index,
+			outcome.StatusCode,
+			trace,
+			outcome.SessionID,
+			outcome.Duration.Round(time.Millisecond),
+			truncate(outcome.Error, 240),
+		)
+	}
+}
+
+func collectFailedOutcomes(summary Summary) []RequestOutcome {
+	out := make([]RequestOutcome, 0, summary.Failed)
+	for _, outcome := range summary.Outcomes {
+		if !outcome.OK {
+			out = append(out, outcome)
+		}
+	}
+	return out
+}
+
+func toFailedRequests(summary Summary) []failedRequestRecord {
+	failures := collectFailedOutcomes(summary)
+	sort.Slice(failures, func(i, j int) bool { return failures[i].Index < failures[j].Index })
+
+	out := make([]failedRequestRecord, len(failures))
+	for i, outcome := range failures {
+		out[i].Index = outcome.Index
+		out[i].StatusCode = outcome.StatusCode
+		out[i].TraceID = outcome.TraceID
+		out[i].SessionID = outcome.SessionID
+		if !outcome.StartedAt.IsZero() {
+			out[i].StartedAt = outcome.StartedAt.UTC().Format(time.RFC3339Nano)
+		}
+		if outcome.Duration > 0 {
+			out[i].Duration = outcome.Duration.String()
+		}
+		out[i].Error = outcome.Error
+	}
+	return out
+}
+
 type latencyStats struct {
 	Min time.Duration `json:"min"`
 	P50 time.Duration `json:"p50"`
@@ -131,6 +197,16 @@ type latencyStats struct {
 	P99 time.Duration `json:"p99"`
 	Max time.Duration `json:"max"`
 	Avg time.Duration `json:"avg"`
+}
+
+type failedRequestRecord struct {
+	Index      int    `json:"index"`
+	StatusCode int    `json:"statusCode"`
+	TraceID    string `json:"traceId,omitempty"`
+	SessionID  string `json:"sessionId,omitempty"`
+	StartedAt  string `json:"startedAt,omitempty"`
+	Duration   string `json:"duration,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 func toLatencyStats(values []time.Duration) latencyStats {

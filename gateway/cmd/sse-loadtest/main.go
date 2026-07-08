@@ -33,6 +33,7 @@ func main() {
 	agentID := flag.String("agent-id", "sse-loadtest", "X-Agent-Id header value")
 	sessionPrefix := flag.String("session-prefix", "sse-loadtest", "Prefix for unique X-Session-Id values")
 	jsonOut := flag.String("json-out", "", "Optional path to write JSON report")
+	failuresOut := flag.String("failures-out", "", "Optional path to write failed request details (JSON)")
 	flag.Parse()
 
 	if strings.TrimSpace(*apiKey) == "" {
@@ -86,6 +87,19 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("\nJSON report written to %s\n", *jsonOut)
+	}
+	if strings.TrimSpace(*failuresOut) != "" && summary.Failed > 0 {
+		file, err := os.Create(*failuresOut)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "create failures-out: %v\n", err)
+			os.Exit(1)
+		}
+		defer file.Close()
+		if err := loadtest.WriteFailuresReport(file, summary); err != nil {
+			fmt.Fprintf(os.Stderr, "write failures-out: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Failed request details written to %s\n", *failuresOut)
 	}
 
 	if summary.Failed > 0 {
