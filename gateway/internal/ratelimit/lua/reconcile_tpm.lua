@@ -32,5 +32,14 @@ for i = 1, #members do
   end
 end
 
--- Member already expired from sliding window; no-op.
+-- Member already expired from sliding window (e.g. deep-thinking request >60s).
+-- Late-insert penalty: re-insert actual token consumption into current window
+-- to prevent abuse via long-running requests that evade TPM accounting.
+if actual_tokens > 0 then
+  local penalty_member = tostring(now) .. ':' .. random_suffix .. ':' .. tostring(actual_tokens)
+  redis.call('ZADD', tpm_key, now, penalty_member)
+  redis.call('EXPIRE', tpm_key, key_ttl)
+  return {2, actual_tokens}
+end
+
 return {0, 0}

@@ -63,9 +63,10 @@ type chatCompletionRequest struct {
 
 func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	// 可观测性初始化
 	ctx, traceID, requestID := observability.BeginRequest(ctx, r.Header.Get("X-Request-Id"))
 	w.Header().Set("X-Trace-Id", traceID)
-
+	// ApiKey 鉴权
 	ctx, keyDigest, err := auth.AuthenticateGatewayKey(ctx, r.Header.Get("Authorization"), h.keyStore)
 	if err != nil {
 		if auth.IsUnauthorizedKeyError(err) {
@@ -82,7 +83,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Auth cache is temporarily unavailable")
 		return
 	}
-
+	// 请求体JSON反序列化、请求参数校验
 	var request chatCompletionRequest
 	bodyBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
 	if err != nil {
@@ -124,6 +125,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		slog.String("model_access_tier", apiKeyContext.EffectiveModelAccessTier()),
 	)
 
+	// 模型访问权限校验
 	if h.channelRouter != nil {
 		if err := h.channelRouter.ValidateModelAccess(ctx, router.Request{
 			GatewayModelName: request.Model,
@@ -168,6 +170,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		HashKey:          router.ExtractHashKey(r, bodyBytes, apiKeyContext.TenantId),
 	}
 
+	// 限流
 	if h.rateLimit != nil {
 		estimatedTokens := ratelimit.EstimateRequestTokens(request.Messages, request.reservedOutputTokens())
 		rateResult, err := h.rateLimit.CheckAndDeduct(ctx, apiKeyContext, estimatedTokens)
@@ -197,6 +200,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 
+	// 余额预检
 	if h.balancePrecheck != nil {
 		_, err = h.balancePrecheck.Check(ctx, apiKeyContext)
 		if err != nil {
@@ -227,6 +231,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 
+	// 通道路由
 	if h.channelRouter != nil {
 		ctx, route, err = h.channelRouter.Route(ctx, routeRequest)
 		if err != nil {
