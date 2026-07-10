@@ -111,6 +111,16 @@ func (ring *ConsistentHashRing) NextHealthy(
 	}
 
 	start := (startRingIndex + 1) % len(ring.nodes)
+	failedChannelID := ring.nodes[startRingIndex].channelID
+	// 物理去重-快速推进指针，避免重复尝试不可用渠道
+	for ring.nodes[start].channelID == failedChannelID {
+		next := (start + 1) % len(ring.nodes)
+		if next == startRingIndex {
+			break
+		}
+		start = next
+	}
+	
 	channelID, ringIndex, ok := ring.selectFromIndex(start, skip)
 	if !ok {
 		return 0, startRingIndex, ErrHashRingExhausted
