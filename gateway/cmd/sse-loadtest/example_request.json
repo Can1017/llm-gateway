@@ -9,9 +9,9 @@
       "role": "user"
     }
   ],
-  "model": "deepseek-flash",
+  "model": "gpt-5.5",
   "thinking": {
-    "type": "enabled"
+    "type": "disabled"
   },
   "max_tokens": 2048,
   "response_format": {

@@ -64,17 +64,24 @@ public class BillingAggregator {
         return true;
     }
 
-    public void flushAll(String reason) {
+    public synchronized void flushAll(String reason) {
         ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot = activeMap.getAndSet(new ConcurrentHashMap<>());
         List<BillingEvent> requestLogEvents = requestLogBuffer.drain();
-        pendingEvents.set(0);
+        long snapshotEventCount = countEvents(snapshot);
+        pendingEvents.updateAndGet(current -> Math.max(0, current - snapshotEventCount));
         if (snapshot.isEmpty() && requestLogEvents.isEmpty()) {
             return;
         }
         log.info("billing flush triggered reason={} keys={} requestLogs={}",
                 reason, snapshot.size(), requestLogEvents.size());
         var offsetsSnapshot = offsetTracker.snapshotPending();
-        flushService.flushSnapshot(snapshot, requestLogEvents, offsetsSnapshot);
+        try {
+            flushService.flushSnapshot(snapshot, requestLogEvents, offsetsSnapshot);
+        } catch (RuntimeException ex) {
+            restoreFailedSnapshot(snapshot, requestLogEvents, snapshotEventCount);
+            log.error("billing flush failed and snapshot restored reason={} keys={} requestLogs={}",
+                    reason, snapshot.size(), requestLogEvents.size(), ex);
+        }
     }
 
     public void flushIfStale() {
@@ -111,5 +118,31 @@ public class BillingAggregator {
                 || requestLogBuffer.size() >= aggregate.getMaxPendingEvents()) {
             flushAll("capacity-threshold");
         }
+    }
+
+    private void restoreFailedSnapshot(
+            ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot,
+            List<BillingEvent> requestLogEvents,
+            long snapshotEventCount
+    ) {
+        for (Map.Entry<AggregateKey, WindowAccumulator> entry : snapshot.entrySet()) {
+            WindowAccumulator.AccumulatorSnapshot failedSnapshot = entry.getValue().snapshot();
+            if (failedSnapshot.requestCount() <= 0) {
+                continue;
+            }
+            activeMap.get().merge(entry.getKey(), entry.getValue(), (current, failed) -> {
+                current.mergeSnapshot(failedSnapshot);
+                return current;
+            });
+        }
+        pendingEvents.addAndGet(snapshotEventCount);
+        requestLogBuffer.offerAll(requestLogEvents);
+    }
+
+    private long countEvents(ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot) {
+        return snapshot.values().stream()
+                .map(WindowAccumulator::snapshot)
+                .mapToLong(WindowAccumulator.AccumulatorSnapshot::requestCount)
+                .sum();
     }
 }

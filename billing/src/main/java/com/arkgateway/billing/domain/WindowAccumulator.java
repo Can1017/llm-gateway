@@ -54,6 +54,38 @@ public class WindowAccumulator {
         );
     }
 
+    public AccumulatorSnapshot snapshot() {
+        return new AccumulatorSnapshot(
+                promptCacheHitTokens.get(),
+                promptCacheMissTokens.get(),
+                promptCacheWriteTokens.get(),
+                completionTokens.get(),
+                requestCount.get(),
+                Set.copyOf(eventIds),
+                billingScope,
+                balanceUserId
+        );
+    }
+
+    public void mergeSnapshot(AccumulatorSnapshot snapshot) {
+        if (snapshot == null || snapshot.requestCount() <= 0) {
+            return;
+        }
+        promptCacheHitTokens.addAndGet(Math.max(0, snapshot.promptCacheHitTokens()));
+        promptCacheMissTokens.addAndGet(Math.max(0, snapshot.promptCacheMissTokens()));
+        promptCacheWriteTokens.addAndGet(Math.max(0, snapshot.promptCacheWriteTokens()));
+        completionTokens.addAndGet(Math.max(0, snapshot.completionTokens()));
+        requestCount.addAndGet(Math.max(0, snapshot.requestCount()));
+        eventIds.addAll(snapshot.eventIds());
+        if (billingScope == null) {
+            billingScope = snapshot.billingScope();
+        }
+        if (balanceUserId == null) {
+            balanceUserId = snapshot.balanceUserId();
+        }
+        lastEventMillis = System.currentTimeMillis();
+    }
+
     public long getLastEventMillis() {
         return lastEventMillis;
     }

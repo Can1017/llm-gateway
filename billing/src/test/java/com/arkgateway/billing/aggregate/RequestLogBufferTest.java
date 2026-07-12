@@ -3,6 +3,8 @@ package com.arkgateway.billing.aggregate;
 import com.arkgateway.billing.domain.BillingEvent;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -23,6 +25,18 @@ class RequestLogBufferTest {
         assertEquals(1, drained.size());
         assertEquals("trace-1", drained.get(0).traceId());
         assertEquals(0, buffer.size());
+    }
+
+    @Test
+    void offersDrainedEventsBackInBatch() {
+        RequestLogBuffer buffer = new RequestLogBuffer();
+        BillingEvent first = sampleEvent("evt-1", "trace-1");
+        BillingEvent second = sampleEvent("evt-2", "trace-2");
+
+        assertEquals(2, buffer.offerAll(List.of(first, second)));
+        assertEquals(2, buffer.size());
+        assertEquals(0, buffer.offerAll(List.of(first)));
+        assertEquals(2, buffer.size());
     }
 
     private BillingEvent sampleEvent(String eventId, String traceId) {

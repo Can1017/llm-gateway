@@ -28,6 +28,19 @@ public class RequestLogBuffer {
         return accepted;
     }
 
+    public int offerAll(List<BillingEvent> events) {
+        if (events == null || events.isEmpty()) {
+            return 0;
+        }
+        int accepted = 0;
+        for (BillingEvent event : events) {
+            if (offer(event)) {
+                accepted++;
+            }
+        }
+        return accepted;
+    }
+
     public int size() {
         return pendingByTraceId.get().size();
     }

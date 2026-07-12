@@ -275,3 +275,19 @@ go run ./cmd/pprof-capture `
   -cpu-seconds 30 `
   -body-file ./cmd/sse-loadtest/example_request.json `
   -out ./profiles
+
+## 推荐工作流（改代码 / Lua 后）
+
+```
+# 1. 构建并启动相关服务
+docker compose up -d --build gateway-1 gateway-2 gateway-3 billing admin
+
+# 2. 看是否起来
+docker compose ps
+
+# 3. 看日志（可选）
+docker compose logs -f gateway-1 billing
+只改了 Gateway
+docker compose up -d --build gateway-1 gateway-2 gateway-3
+```
+

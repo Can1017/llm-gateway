@@ -24,6 +24,8 @@ spring:
       enable-auto-commit: false
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
       value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      max-poll-records: 3000 #一次性拉取多一点消息，提高内存聚合率
+
 
 management:
   endpoints:

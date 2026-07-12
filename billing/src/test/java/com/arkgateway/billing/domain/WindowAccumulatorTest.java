@@ -24,6 +24,39 @@ class WindowAccumulatorTest {
         assertEquals(5, snapshot.promptCacheWriteTokens());
     }
 
+    @Test
+    void snapshotDoesNotResetAccumulator() {
+        WindowAccumulator accumulator = new WindowAccumulator();
+        accumulator.accumulate(sampleEvent("evt-1", 100, 20, 10, 5));
+
+        WindowAccumulator.AccumulatorSnapshot snapshot = accumulator.snapshot();
+        WindowAccumulator.AccumulatorSnapshot afterSnapshot = accumulator.snapshot();
+
+        assertEquals(1, snapshot.requestCount());
+        assertEquals(1, afterSnapshot.requestCount());
+        assertEquals(100, afterSnapshot.completionTokens());
+    }
+
+    @Test
+    void mergesFailedSnapshotBackIntoAccumulator() {
+        WindowAccumulator current = new WindowAccumulator();
+        current.accumulate(sampleEvent("evt-current", 100, 20, 10, 5));
+
+        WindowAccumulator failed = new WindowAccumulator();
+        failed.accumulate(sampleEvent("evt-failed", 50, 6, 7, 8));
+
+        current.mergeSnapshot(failed.snapshot());
+        WindowAccumulator.AccumulatorSnapshot merged = current.snapshot();
+
+        assertEquals(2, merged.requestCount());
+        assertEquals(150, merged.completionTokens());
+        assertEquals(26, merged.promptCacheHitTokens());
+        assertEquals(17, merged.promptCacheMissTokens());
+        assertEquals(13, merged.promptCacheWriteTokens());
+        assertTrue(merged.eventIds().contains("evt-current"));
+        assertTrue(merged.eventIds().contains("evt-failed"));
+    }
+
     private BillingEvent sampleEvent(
             String eventId,
             int completionTokens,

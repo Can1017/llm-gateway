@@ -18,12 +18,16 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
+import java.util.TreeSet;
 
 @Service
 public class BillingFlushService {
@@ -62,7 +66,7 @@ public class BillingFlushService {
         List<BatchRow> batch = new ArrayList<>(snapshot.size());
         for (Map.Entry<AggregateKey, WindowAccumulator> entry : snapshot.entrySet()) {
             AggregateKey key = entry.getKey();
-            WindowAccumulator.AccumulatorSnapshot accSnapshot = entry.getValue().snapshotAndReset();
+            WindowAccumulator.AccumulatorSnapshot accSnapshot = entry.getValue().snapshot();
             if (accSnapshot.requestCount() <= 0) {
                 continue;
             }
@@ -81,7 +85,7 @@ public class BillingFlushService {
                         accSnapshot,
                         balanceTarget,
                         costUnits,
-                        buildLedgerNo(key)
+                        buildLedgerNo(key, accSnapshot)
                 ));
             } catch (Exception ex) {
                 log.error("failed to build billing batch row key={}", key, ex);
@@ -125,8 +129,26 @@ public class BillingFlushService {
         }
     }
 
-    private String buildLedgerNo(AggregateKey key) {
-        return "AGG-" + key.tenantId() + "-" + key.apiKeyId() + "-"
-                + key.channelId() + "-" + UUID.randomUUID();
+    static String buildLedgerNo(AggregateKey key, WindowAccumulator.AccumulatorSnapshot snapshot) {
+        String source = String.join("|",
+                String.valueOf(key.tenantId()),
+                String.valueOf(key.apiKeyId()),
+                nullToEmpty(key.modelName()),
+                String.valueOf(key.channelId()),
+                nullToEmpty(key.dateHour()),
+                String.join(",", new TreeSet<>(snapshot.eventIds()))
+        );
+
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(source.getBytes(StandardCharsets.UTF_8));
+            return "AGG-" + HexFormat.of().formatHex(digest).substring(0, 60);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 algorithm is unavailable", ex);
+        }
+    }
+
+    private static String nullToEmpty(String value) {
+        return value == null ? "" : value;
     }
 }

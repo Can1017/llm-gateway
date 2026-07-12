@@ -1,7 +1,6 @@
 package com.arkgateway.billing.redis;
 
 import com.arkgateway.billing.domain.BatchRow;
-import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
@@ -16,11 +15,12 @@ public class BatchBalanceDeductor {
     private final StringRedisTemplate stringRedisTemplate;
     private final DefaultRedisScript<List> deductScript;
 
-    public BatchBalanceDeductor(StringRedisTemplate stringRedisTemplate) {
+    public BatchBalanceDeductor(
+            StringRedisTemplate stringRedisTemplate,
+            DefaultRedisScript<List> batchDeductScript
+    ) {
         this.stringRedisTemplate = stringRedisTemplate;
-        this.deductScript = new DefaultRedisScript<>();
-        this.deductScript.setLocation(new ClassPathResource("redis/batch_deduct.lua"));
-        this.deductScript.setResultType(List.class);
+        this.deductScript = batchDeductScript;
     }
 
     public List<DeductResult> deductBatch(List<BatchRow> rows) {
