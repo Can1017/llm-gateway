@@ -1,5 +1,17 @@
 package com.arkgateway.billing.aggregate;
 
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
 import com.arkgateway.billing.config.BillingProperties;
 import com.arkgateway.billing.domain.AggregateKey;
 import com.arkgateway.billing.domain.BillingEvent;
@@ -7,15 +19,6 @@ import com.arkgateway.billing.domain.BillingTime;
 import com.arkgateway.billing.domain.WindowAccumulator;
 import com.arkgateway.billing.kafka.BillingOffsetTracker;
 import com.arkgateway.billing.service.BillingFlushService;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.stereotype.Component;
-
-import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 
 @Component
 public class BillingAggregator {
@@ -26,8 +29,8 @@ public class BillingAggregator {
     private final BillingFlushService flushService;
     private final BillingOffsetTracker offsetTracker;
     private final RequestLogBuffer requestLogBuffer;
-    private final AtomicReference<ConcurrentHashMap<AggregateKey, WindowAccumulator>> activeMap =
-            new AtomicReference<>(new ConcurrentHashMap<>());
+    private final AtomicReference<AggregateBuffer> activeBuffer =
+            new AtomicReference<>(new AggregateBuffer());
     private final AtomicLong pendingEvents = new AtomicLong();
 
     public BillingAggregator(
@@ -51,21 +54,38 @@ public class BillingAggregator {
                 BillingTime.dateHourUtc(event.timestamp())
         );
 
-        ConcurrentHashMap<AggregateKey, WindowAccumulator> map = activeMap.get();
-        WindowAccumulator accumulator = map.computeIfAbsent(key, ignored -> new WindowAccumulator());
-        if (!accumulator.accumulate(event)) {
-            log.debug("skip duplicate billing event eventId={}", event.eventId());
-            return false;
+        AggregateBuffer buffer;
+        WindowAccumulator accumulator;
+        while (true) {
+            buffer = activeBuffer.get();
+            if (!buffer.tryEnter()) {
+                Thread.onSpinWait();
+                continue;
+            }
+            try {
+                if (activeBuffer.get() != buffer) {
+                    continue;
+                }
+                accumulator = buffer.map.computeIfAbsent(key, ignored -> new WindowAccumulator());
+                if (!accumulator.accumulate(event)) {
+                    log.debug("skip duplicate billing event eventId={}", event.eventId());
+                    return false;
+                }
+                break;
+            } finally {
+                buffer.exit();
+            }
         }
         requestLogBuffer.offer(event);
 
         long pending = pendingEvents.incrementAndGet();
-        maybeFlushByCapacity(map.size(), pending);
+        maybeFlushByCapacity(buffer.map.size(), pending);
         return true;
     }
 
     public synchronized void flushAll(String reason) {
-        ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot = activeMap.getAndSet(new ConcurrentHashMap<>());
+        AggregateBuffer buffer = sealAndSwapActiveBuffer();
+        ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot = buffer.map;
         List<BillingEvent> requestLogEvents = requestLogBuffer.drain();
         long snapshotEventCount = countEvents(snapshot);
         pendingEvents.updateAndGet(current -> Math.max(0, current - snapshotEventCount));
@@ -87,7 +107,7 @@ public class BillingAggregator {
     public void flushIfStale() {
         long maxIdleMillis = properties.getAggregate().getMaxIdleMillis();
         boolean requestLogStale = requestLogBuffer.isStale(maxIdleMillis);
-        ConcurrentHashMap<AggregateKey, WindowAccumulator> map = activeMap.get();
+        ConcurrentHashMap<AggregateKey, WindowAccumulator> map = activeBuffer.get().map;
         if (map.isEmpty()) {
             if (requestLogStale) {
                 flushAll("idle-timeout");
@@ -104,7 +124,7 @@ public class BillingAggregator {
     }
 
     public int activeKeyCount() {
-        return activeMap.get().size();
+        return activeBuffer.get().map.size();
     }
 
     public long pendingEventCount() {
@@ -130,7 +150,7 @@ public class BillingAggregator {
             if (failedSnapshot.requestCount() <= 0) {
                 continue;
             }
-            activeMap.get().merge(entry.getKey(), entry.getValue(), (current, failed) -> {
+            activeBuffer.get().map.merge(entry.getKey(), entry.getValue(), (current, failed) -> {
                 current.mergeSnapshot(failedSnapshot);
                 return current;
             });
@@ -144,5 +164,59 @@ public class BillingAggregator {
                 .map(WindowAccumulator::snapshot)
                 .mapToLong(WindowAccumulator.AccumulatorSnapshot::requestCount)
                 .sum();
+    }
+
+    private AggregateBuffer sealAndSwapActiveBuffer() {
+        while (true) {
+            AggregateBuffer current = activeBuffer.get();
+            if (!current.seal()) {
+                Thread.onSpinWait();
+                continue;
+            }
+
+            AggregateBuffer next = new AggregateBuffer();
+            if (activeBuffer.compareAndSet(current, next)) {
+                current.awaitNoWriters();
+                return current;
+            }
+
+            current.unseal();
+        }
+    }
+
+    private static final class AggregateBuffer {
+        private final ConcurrentHashMap<AggregateKey, WindowAccumulator> map = new ConcurrentHashMap<>();
+        private final AtomicBoolean sealed = new AtomicBoolean();
+        private final AtomicInteger inFlightWriters = new AtomicInteger();
+
+        private boolean tryEnter() {
+            if (sealed.get()) {
+                return false;
+            }
+            inFlightWriters.incrementAndGet();
+            if (sealed.get()) {
+                inFlightWriters.decrementAndGet();
+                return false;
+            }
+            return true;
+        }
+
+        private void exit() {
+            inFlightWriters.decrementAndGet();
+        }
+
+        private boolean seal() {
+            return sealed.compareAndSet(false, true);
+        }
+
+        private void unseal() {
+            sealed.set(false);
+        }
+
+        private void awaitNoWriters() {
+            while (inFlightWriters.get() > 0) {
+                Thread.onSpinWait();
+            }
+        }
     }
 }

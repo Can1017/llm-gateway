@@ -7,21 +7,38 @@ import org.springframework.util.StringUtils;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 @Component
 public class RequestLogBuffer {
 
-    private final AtomicReference<ConcurrentHashMap<String, BillingEvent>> pendingByTraceId =
-            new AtomicReference<>(new ConcurrentHashMap<>());
+    private final AtomicReference<LogBuffer> activeBuffer = new AtomicReference<>(new LogBuffer());
     private final AtomicLong lastEventMillis = new AtomicLong(System.currentTimeMillis());
 
     public boolean offer(BillingEvent event) {
         if (event == null || !StringUtils.hasText(event.traceId()) || !StringUtils.hasText(event.eventId())) {
             return false;
         }
-        boolean accepted = pendingByTraceId.get().putIfAbsent(event.traceId().trim(), event) == null;
+        boolean accepted;
+        while (true) {
+            LogBuffer buffer = activeBuffer.get();
+            if (!buffer.tryEnter()) {
+                Thread.onSpinWait();
+                continue;
+            }
+            try {
+                if (activeBuffer.get() != buffer) {
+                    continue;
+                }
+                accepted = buffer.pendingByTraceId.putIfAbsent(event.traceId().trim(), event) == null;
+                break;
+            } finally {
+                buffer.exit();
+            }
+        }
         if (accepted) {
             lastEventMillis.set(System.currentTimeMillis());
         }
@@ -42,21 +59,75 @@ public class RequestLogBuffer {
     }
 
     public int size() {
-        return pendingByTraceId.get().size();
+        return activeBuffer.get().pendingByTraceId.size();
     }
 
     public boolean isStale(long maxIdleMillis) {
-        if (pendingByTraceId.get().isEmpty()) {
+        if (activeBuffer.get().pendingByTraceId.isEmpty()) {
             return false;
         }
         return System.currentTimeMillis() - lastEventMillis.get() >= maxIdleMillis;
     }
 
     public List<BillingEvent> drain() {
-        ConcurrentHashMap<String, BillingEvent> snapshot = pendingByTraceId.getAndSet(new ConcurrentHashMap<>());
+        ConcurrentHashMap<String, BillingEvent> snapshot = sealAndSwapActiveBuffer().pendingByTraceId;
         if (snapshot.isEmpty()) {
             return List.of();
         }
         return new ArrayList<>(snapshot.values());
+    }
+
+    private LogBuffer sealAndSwapActiveBuffer() {
+        while (true) {
+            LogBuffer current = activeBuffer.get();
+            if (!current.seal()) {
+                Thread.onSpinWait();
+                continue;
+            }
+
+            LogBuffer next = new LogBuffer();
+            if (activeBuffer.compareAndSet(current, next)) {
+                current.awaitNoWriters();
+                return current;
+            }
+
+            current.unseal();
+        }
+    }
+
+    private static final class LogBuffer {
+        private final ConcurrentHashMap<String, BillingEvent> pendingByTraceId = new ConcurrentHashMap<>();
+        private final AtomicBoolean sealed = new AtomicBoolean();
+        private final AtomicInteger inFlightWriters = new AtomicInteger();
+
+        private boolean tryEnter() {
+            if (sealed.get()) {
+                return false;
+            }
+            inFlightWriters.incrementAndGet();
+            if (sealed.get()) {
+                inFlightWriters.decrementAndGet();
+                return false;
+            }
+            return true;
+        }
+
+        private void exit() {
+            inFlightWriters.decrementAndGet();
+        }
+
+        private boolean seal() {
+            return sealed.compareAndSet(false, true);
+        }
+
+        private void unseal() {
+            sealed.set(false);
+        }
+
+        private void awaitNoWriters() {
+            while (inFlightWriters.get() > 0) {
+                Thread.onSpinWait();
+            }
+        }
     }
 }
