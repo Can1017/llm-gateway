@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,13 +32,22 @@ func buildUpstreamBody(body []byte, upstreamModel string) ([]byte, error) {
 }
 
 func buildUpstreamBodyForMode(body []byte, upstreamModel string, streaming bool) ([]byte, error) {
-	var payload map[string]any
+	// Decode only routing fields. Re-marshalling nested maps sorts tool schemas
+	// and converts numeric constraints to float64, changing provider prompts.
+	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("decode client request body: %w", err)
 	}
-	payload["model"] = upstreamModel
+	if payload == nil {
+		return nil, fmt.Errorf("expected request object")
+	}
+	model, err := json.Marshal(upstreamModel)
+	if err != nil {
+		return nil, err
+	}
+	payload["model"] = model
 	if _, ok := payload["stream"]; !ok {
-		payload["stream"] = streaming
+		payload["stream"] = json.RawMessage(strconv.FormatBool(streaming))
 	}
 	return json.Marshal(payload)
 }
@@ -48,21 +58,26 @@ func prepareStreamBody(body []byte, injectUsage bool) ([]byte, bool) {
 	if !injectUsage || len(body) == 0 {
 		return body, false
 	}
-	var payload map[string]any
+	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return body, false
 	}
-	var opts map[string]any
-	if existing, ok := payload["stream_options"].(map[string]any); ok {
-		opts = existing
-		if v, exists := opts["include_usage"].(bool); exists && v {
-			return body, false
-		}
-	} else {
-		opts = make(map[string]any, 1)
+	if payload == nil {
+		return body, false
 	}
-	opts["include_usage"] = true
-	payload["stream_options"] = opts
+	var opts map[string]json.RawMessage
+	if err := json.Unmarshal(payload["stream_options"], &opts); err != nil || opts == nil {
+		opts = make(map[string]json.RawMessage, 1)
+	}
+	if string(opts["include_usage"]) == "true" {
+		return body, false
+	}
+	opts["include_usage"] = json.RawMessage("true")
+	options, err := json.Marshal(opts)
+	if err != nil {
+		return body, false
+	}
+	payload["stream_options"] = options
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return body, false
