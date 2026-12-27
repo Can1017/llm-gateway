@@ -151,8 +151,16 @@ func (p *Proxy) failoverLoop(
 		// A committed response cannot be retried, but an interrupted upstream
 		// still counts against its channel. Client and local cancellations do not.
 		committed := errors.Is(err, ErrStreamStarted)
+		var clientErr *UpstreamClientError
 		var reason circuitbreaker.FailureReason
 		switch {
+		case errors.As(err, &clientErr):
+			rec.Outcome = "client_error"
+			stats.Attempts = append(stats.Attempts, rec)
+			stats.UsageStatus = UsageStatusUnknown
+			stats.UsageReason = "client_error"
+			// Caller request error (e.g. 400 context limit): do not trip circuit breaker or fail over.
+			return nil, finalizeFailure(err, "client_error")
 		case errors.Is(err, ErrClientDisconnected), ctx.Err() != nil, r.Context().Err() != nil:
 			rec.Outcome = UsageReasonClientDisconnected
 			stats.Attempts = append(stats.Attempts, rec)
@@ -341,6 +349,13 @@ func (p *Proxy) syncOnce(
 
 	stats.TTFBMs = time.Since(startedAt).Milliseconds()
 
+	if isClientRejectionStatus(upstreamResp.StatusCode) {
+		return stats, &UpstreamClientError{
+			StatusCode:  upstreamResp.StatusCode,
+			ContentType: upstreamResp.Header.Get("Content-Type"),
+			Body:        responseBody,
+		}
+	}
 	if upstreamResp.StatusCode != http.StatusOK {
 		detail := strings.TrimSpace(string(responseBody))
 		if detail != "" {

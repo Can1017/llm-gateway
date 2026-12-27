@@ -297,6 +297,16 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if request.Stream {
 		stats, err := h.sseProxy.ProxyChatCompletions(ctx, w, r, proxyInput)
 		if err != nil {
+			var clientErr *sse.UpstreamClientError
+			if errors.As(err, &clientErr) {
+				h.releaseReservation(ctx, false)
+				h.logger.Warn(ctx, observability.StageProxy, "upstream rejected streaming request with 4xx",
+					slog.String("model", request.Model),
+					slog.Int("status", clientErr.StatusCode),
+				)
+				writeUpstreamClientError(w, clientErr)
+				return
+			}
 			partial, hasPartial := sse.PartialStatsFromError(err)
 			if errors.Is(err, sse.ErrClientDisconnected) {
 				h.logger.Info(ctx, observability.StageProxy, "client disconnected during stream")
@@ -343,6 +353,16 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	stats, err := h.sseProxy.ProxySyncChatCompletions(ctx, w, r, proxyInput)
 	if err != nil {
+		var clientErr *sse.UpstreamClientError
+		if errors.As(err, &clientErr) {
+			h.releaseReservation(ctx, false)
+			h.logger.Warn(ctx, observability.StageProxy, "upstream rejected sync request with 4xx",
+				slog.String("model", request.Model),
+				slog.Int("status", clientErr.StatusCode),
+			)
+			writeUpstreamClientError(w, clientErr)
+			return
+		}
 		partial, hasPartial := sse.PartialStatsFromError(err)
 		if errors.Is(err, sse.ErrClientDisconnected) {
 			h.logger.Info(ctx, observability.StageProxy, "client disconnected during sync request")
@@ -368,6 +388,16 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.logBillingEvent(ctx, apiKeyContext, request.Model, request.Stream, stats)
+}
+
+func writeUpstreamClientError(w http.ResponseWriter, err *sse.UpstreamClientError) {
+	ct := err.ContentType
+	if ct == "" {
+		ct = "application/json"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.WriteHeader(err.StatusCode)
+	_, _ = w.Write(err.Body)
 }
 
 func (request chatCompletionRequest) reservedOutputTokens() *int {

@@ -30,6 +30,29 @@ var (
 	ErrStreamStarted = errors.New("upstream stream already started")
 )
 
+const maxUpstreamClientErrorBytes = 64 << 10
+
+// UpstreamClientError represents a non-retryable 4xx rejection caused by the caller's request
+// (e.g. HTTP 400 context length exceeded). It must not trip the channel circuit breaker or trigger failover.
+type UpstreamClientError struct {
+	StatusCode  int
+	ContentType string
+	Body        []byte
+}
+
+func (e *UpstreamClientError) Error() string {
+	return fmt.Sprintf("upstream client error: status=%d body=%s", e.StatusCode, strings.TrimSpace(string(e.Body)))
+}
+
+func isClientRejectionStatus(code int) bool {
+	return code >= http.StatusBadRequest &&
+		code < http.StatusInternalServerError &&
+		code != http.StatusUnauthorized &&
+		code != http.StatusForbidden &&
+		code != http.StatusRequestTimeout &&
+		code != http.StatusTooManyRequests
+}
+
 type Proxy struct {
 	client            *http.Client
 	router            *router.Router
@@ -171,6 +194,18 @@ func (p *Proxy) streamOnce(
 			injectedUsage = false
 			upstreamBody = body
 			continue
+		}
+		if isClientRejectionStatus(resp.StatusCode) {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamClientErrorBytes))
+			ct := resp.Header.Get("Content-Type")
+			_ = resp.Body.Close()
+			resp = nil
+			err = &UpstreamClientError{
+				StatusCode:  stats.UpstreamStatusCode,
+				ContentType: ct,
+				Body:        errBody,
+			}
+			break
 		}
 		if resp.StatusCode != http.StatusOK {
 			err = fmt.Errorf("status=%d body=%s", resp.StatusCode, readUpstreamErrorBody(resp.Body))
