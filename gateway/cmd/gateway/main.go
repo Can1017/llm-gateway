@@ -104,6 +104,8 @@ func main() {
 		Addr:              addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {
@@ -124,6 +126,7 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Printf("gateway shutdown: %v", err)
 	}
+	sseProxy.CloseIdleConnections()
 }
 
 func healthHandler(w http.ResponseWriter, _ *http.Request) {

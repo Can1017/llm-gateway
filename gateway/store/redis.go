@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -19,10 +20,14 @@ func NewRedis(addr string) (*RedisStore, error) {
 	}
 
 	client := redis.NewClient(&redis.Options{
-		Addr:         addr,
-		DialTimeout:  3 * time.Second,
-		ReadTimeout:  2 * time.Second,
-		WriteTimeout: 2 * time.Second,
+		Addr:            addr,
+		DialTimeout:     3 * time.Second,
+		ReadTimeout:     2 * time.Second,
+		WriteTimeout:    2 * time.Second,
+		PoolSize:        envIntOrDefault("REDIS_POOL_SIZE", 64),
+		MinIdleConns:    envIntOrDefault("REDIS_MIN_IDLE_CONNS", 8),
+		ConnMaxIdleTime: 90 * time.Second,
+		PoolTimeout:     3 * time.Second,
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -96,4 +101,16 @@ func envOrDefault(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envIntOrDefault(key string, fallback int) int {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return fallback
+	}
+	return v
 }

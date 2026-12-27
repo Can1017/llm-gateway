@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/config"
@@ -17,13 +18,14 @@ import (
 )
 
 var (
-	ErrStreamingUnsupported = errors.New("streaming is not supported by the HTTP server")
-	ErrFirstChunkTimeout    = errors.New("upstream first chunk timeout")
-	ErrUpstreamTimeout      = errors.New("upstream timeout")
-	ErrUpstreamEmptyStream  = errors.New("upstream closed stream before first event")
-	ErrClientDisconnected   = errors.New("client disconnected")
-	ErrFailoverExhausted    = errors.New("upstream failover exhausted")
-	ErrUpstreamUnavailable  = errors.New("upstream unavailable")
+	ErrStreamingUnsupported     = errors.New("streaming is not supported by the HTTP server")
+	ErrFirstChunkTimeout        = errors.New("upstream first chunk timeout")
+	ErrUpstreamTimeout          = errors.New("upstream timeout")
+	ErrUpstreamEmptyStream      = errors.New("upstream closed stream before first event")
+	ErrClientDisconnected       = errors.New("client disconnected")
+	ErrFailoverExhausted        = errors.New("upstream failover exhausted")
+	ErrUpstreamUnavailable      = errors.New("upstream unavailable")
+	ErrUpstreamResponseTooLarge = errors.New("upstream response exceeds size limit")
 	// ErrStreamStarted means response headers were already sent to the client.
 	ErrStreamStarted = errors.New("upstream stream already started")
 )
@@ -49,6 +51,20 @@ func NewProxy(opts Options) *Proxy {
 		rateLimit:         opts.RateLimit,
 		logger:            lg,
 		injectStreamUsage: opts.InjectStreamUsage,
+	}
+}
+
+var scannerBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 8*1024)
+		return &b
+	},
+}
+
+// CloseIdleConnections releases idle connections in the shared upstream transport pool.
+func (p *Proxy) CloseIdleConnections() {
+	if p != nil && p.client != nil {
+		p.client.CloseIdleConnections()
 	}
 }
 
@@ -163,8 +179,14 @@ func (p *Proxy) streamOnce(
 			break
 		}
 		stats.UpstreamAccepted = true
+		bufPtr := scannerBufPool.Get().(*[]byte)
+		defer func() {
+			if cap(*bufPtr) <= 64*1024 {
+				scannerBufPool.Put(bufPtr)
+			}
+		}()
 		scanner = bufio.NewScanner(resp.Body)
-		scanner.Buffer(nil, maxEventBytes)
+		scanner.Buffer(*bufPtr, maxEventBytes)
 		// Wait until the first forwardable event (skip heartbeats and injected usage-only frames)
 		// before stopping the first-event timer or committing HTTP 200.
 		for {
@@ -186,6 +208,7 @@ func (p *Proxy) streamOnce(
 		break
 	}
 	if resp != nil {
+		resp.Body = wrapOnceClose(resp.Body)
 		defer resp.Body.Close()
 	}
 
@@ -237,15 +260,18 @@ func (p *Proxy) streamOnce(
 		if err := controller.Flush(); err != nil {
 			return stats, fmt.Errorf("%w: flush: %w", ErrClientDisconnected, err)
 		}
+		if current.data == "[DONE]" {
+			// Complete once [DONE] has been written and flushed cleanly, before checking
+			// cancellation so a simultaneous client close does not downgrade verified usage.
+			drainStreamTail(resp.Body, sseTailDrainBytes, sseTailDrainTimeout)
+			stats.ResponseComplete = true
+			return stats, nil
+		}
 		if r.Context().Err() != nil {
 			return stats, ErrClientDisconnected
 		}
 		if err := parentCtx.Err(); err != nil {
 			return stats, fmt.Errorf("%w: %w", ErrStreamStarted, err)
-		}
-		if current.data == "[DONE]" {
-			stats.ResponseComplete = true
-			return stats, nil
 		}
 		current, err = readEvent(scanner)
 		if r.Context().Err() != nil {
@@ -261,7 +287,22 @@ func (p *Proxy) streamOnce(
 }
 
 // Limit one event, including multi-line data and comments, not the entire stream.
-const maxEventBytes = 1 << 20
+const (
+	maxEventBytes       = 1 << 20
+	sseTailDrainBytes   = 512
+	sseTailDrainTimeout = 15 * time.Millisecond
+)
+
+func drainStreamTail(body io.ReadCloser, maxBytes int64, timeout time.Duration) {
+	if body == nil {
+		return
+	}
+	timer := time.AfterFunc(timeout, func() {
+		_ = body.Close()
+	})
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxBytes))
+	timer.Stop()
+}
 
 type event struct {
 	wire string

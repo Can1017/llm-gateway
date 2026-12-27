@@ -115,11 +115,44 @@ func buildUpstreamRequest(
 	return req, nil
 }
 
+type connectTimeoutKey struct{}
+
+func withConnectTimeout(ctx context.Context, timeoutMs int) context.Context {
+	if timeoutMs <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, connectTimeoutKey{}, time.Duration(timeoutMs)*time.Millisecond)
+}
+
+func connectTimeoutFromContext(ctx context.Context) (time.Duration, bool) {
+	d, ok := ctx.Value(connectTimeoutKey{}).(time.Duration)
+	return d, ok && d > 0
+}
+
 func newUpstreamClient() *http.Client {
-	return &http.Client{
-		Transport: &http.Transport{
-			DisableCompression: true,
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          1024,
+		MaxIdleConnsPerHost:   256,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DisableCompression:    true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if timeout, ok := connectTimeoutFromContext(ctx); ok {
+				dialCtx, cancel := context.WithTimeout(ctx, timeout)
+				defer cancel()
+				return dialer.DialContext(dialCtx, network, addr)
+			}
+			return dialer.DialContext(ctx, network, addr)
 		},
+	}
+	return &http.Client{
+		Transport: transport,
 	}
 }
 
@@ -138,21 +171,10 @@ func readContext(parent context.Context, timeoutMs int) (context.Context, contex
 }
 
 func doUpstreamWithConnectTimeout(client *http.Client, req *http.Request, connectTimeoutMs int) (*http.Response, error) {
-	if connectTimeoutMs <= 0 {
-		return client.Do(req)
+	if connectTimeoutMs > 0 {
+		req = req.Clone(withConnectTimeout(req.Context(), connectTimeoutMs))
 	}
-
-	dialer := &net.Dialer{Timeout: time.Duration(connectTimeoutMs) * time.Millisecond}
-	upstreamClient := &http.Client{
-		Transport: &http.Transport{
-			DisableCompression: true,
-			DialContext:        dialer.DialContext,
-		},
-	}
-	if client != nil {
-		upstreamClient.CheckRedirect = client.CheckRedirect
-	}
-	return upstreamClient.Do(req)
+	return client.Do(req)
 }
 
 func readUpstreamErrorBody(body io.Reader) string {

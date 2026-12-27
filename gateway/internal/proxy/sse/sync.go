@@ -5,28 +5,59 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 )
 
 const maxUpstreamResponseBytes = 8 << 20
 
-func readAllWithContext(ctx context.Context, reader io.Reader, limit int64) ([]byte, error) {
-	type readResult struct {
-		body []byte
-		err  error
+type onceCloseReadCloser struct {
+	io.ReadCloser
+	once sync.Once
+	err  error
+}
+
+func (b *onceCloseReadCloser) Close() error {
+	b.once.Do(func() {
+		b.err = b.ReadCloser.Close()
+	})
+	return b.err
+}
+
+func wrapOnceClose(body io.ReadCloser) io.ReadCloser {
+	if body == nil {
+		return nil
 	}
+	if oc, ok := body.(*onceCloseReadCloser); ok {
+		return oc
+	}
+	return &onceCloseReadCloser{ReadCloser: body}
+}
 
-	resultCh := make(chan readResult, 1)
-	go func() {
-		body, err := io.ReadAll(io.LimitReader(reader, limit))
-		resultCh <- readResult{body: body, err: err}
-	}()
+func readAllWithContext(ctx context.Context, body io.ReadCloser, limit int64) ([]byte, error) {
+	body = wrapOnceClose(body)
+	stop := context.AfterFunc(ctx, func() {
+		_ = body.Close()
+	})
+	defer stop()
 
-	select {
-	case <-ctx.Done():
+	readLimit := limit
+	if limit > 0 {
+		readLimit = limit + 1
+	}
+	data, err := io.ReadAll(io.LimitReader(body, readLimit))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	if ctx.Err() != nil {
 		return nil, ctx.Err()
-	case result := <-resultCh:
-		return result.body, result.err
 	}
+	if limit > 0 && int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: limit=%d", ErrUpstreamResponseTooLarge, limit)
+	}
+	return data, nil
 }
 
 func captureUsageFromJSONBody(body []byte, stats *attemptStats) {

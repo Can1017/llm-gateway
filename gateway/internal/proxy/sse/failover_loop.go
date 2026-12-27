@@ -211,11 +211,27 @@ func (p *Proxy) failoverLoop(
 			stats.UsageStatus = UsageStatusUnknown
 			stats.UsageReason = UsageReasonUpstreamFailed
 		default:
-			rec.Outcome = UsageReasonUpstreamFailed
-			stats.Attempts = append(stats.Attempts, rec)
+			outcome := UsageReasonUpstreamFailed
+			if attemptStats != nil && attemptStats.UpstreamAccepted {
+				outcome = UsageReasonStreamInterrupted
+				rec.Outcome = outcome
+				stats.Attempts = append(stats.Attempts, rec)
+				if uncertainRecord == nil {
+					copyRec := rec
+					uncertainRecord = &copyRec
+					uncertainReason = outcome
+				}
+				stats.HasUncertainAttempt = true
+				if p.circuits != nil {
+					p.circuits.OnUpstreamFailure(route.ChannelID, circuitbreaker.FailureUpstreamHTTP)
+				}
+			} else {
+				rec.Outcome = outcome
+				stats.Attempts = append(stats.Attempts, rec)
+			}
 			stats.UsageStatus = UsageStatusUnknown
-			stats.UsageReason = UsageReasonUpstreamFailed
-			return nil, finalizeFailure(err, UsageReasonUpstreamFailed)
+			stats.UsageReason = outcome
+			return nil, finalizeFailure(err, outcome)
 		}
 		if p.circuits != nil {
 			p.circuits.OnUpstreamFailure(route.ChannelID, reason)
@@ -247,7 +263,9 @@ func (p *Proxy) reconcileTPM(ctx context.Context, actualTokens int) string {
 	if !ok {
 		return "no_reservation"
 	}
-	status, err := p.rateLimit.ReconcileTPMWithStatus(ctx, reservation.ApiKeyID, reservation.RandomSuffix, actualTokens)
+	reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	status, err := p.rateLimit.ReconcileTPMWithStatus(reconcileCtx, reservation.ApiKeyID, reservation.RandomSuffix, actualTokens)
 	if err != nil {
 		if p.logger != nil {
 			p.logger.Warn(ctx, observability.StageRateLimit, "tpm reconcile failed",
@@ -279,19 +297,14 @@ func (p *Proxy) syncOnce(
 ) (*attemptStats, error) {
 	attemptCtx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
+	stopWatching := context.AfterFunc(r.Context(), cancel)
+	defer stopWatching()
 
-	go func() {
-		select {
-		case <-r.Context().Done():
-			cancel()
-		case <-attemptCtx.Done():
-		}
-	}()
+	// Decouple TCP connect timeout (dial-only via context value) from response read timeout.
+	readCtx, cancelRead := readContext(attemptCtx, route.ReadTimeoutMs)
+	defer cancelRead()
 
-	connectCtx, cancelConnect := connectContext(attemptCtx, route.ConnectTimeoutMs)
-	defer cancelConnect()
-
-	upstreamReq, err := buildUpstreamRequest(connectCtx, body, route, false)
+	upstreamReq, err := buildUpstreamRequest(withConnectTimeout(readCtx, route.ConnectTimeoutMs), body, route, false)
 	if err != nil {
 		return nil, err
 	}
@@ -299,25 +312,23 @@ func (p *Proxy) syncOnce(
 	startedAt := time.Now()
 	upstreamResp, err := p.client.Do(upstreamReq)
 	if err != nil {
-		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+		if r.Context().Err() != nil {
 			return nil, ErrClientDisconnected
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(readCtx.Err(), context.DeadlineExceeded) {
 			return nil, fmt.Errorf("%w: %w", ErrUpstreamTimeout, err)
 		}
 		return nil, wrapUpstreamUnavailable(err)
 	}
-	defer upstreamResp.Body.Close()
+	respBody := wrapOnceClose(upstreamResp.Body)
+	defer respBody.Close()
 
 	stats := &attemptStats{UpstreamStatusCode: upstreamResp.StatusCode}
 	if upstreamResp.StatusCode == http.StatusOK {
 		stats.UpstreamAccepted = true
 	}
 
-	readCtx, cancelRead := readContext(attemptCtx, route.ReadTimeoutMs)
-	defer cancelRead()
-
-	responseBody, err := readAllWithContext(readCtx, upstreamResp.Body, maxUpstreamResponseBytes)
+	responseBody, err := readAllWithContext(readCtx, respBody, maxUpstreamResponseBytes)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return stats, ErrClientDisconnected
