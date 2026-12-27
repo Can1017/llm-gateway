@@ -56,6 +56,7 @@ func NewHandler(
 type chatCompletionRequest struct {
 	Model               string            `json:"model"`
 	Messages            []json.RawMessage `json:"messages"`
+	Tools               json.RawMessage   `json:"tools"`
 	Stream              bool              `json:"stream"`
 	MaxTokens           *int              `json:"max_tokens"`
 	MaxCompletionTokens *int              `json:"max_completion_tokens"`
@@ -172,13 +173,21 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// 限流
 	if h.rateLimit != nil {
-		estimatedTokens := ratelimit.EstimateRequestTokens(request.Messages, request.reservedOutputTokens())
+		estimate := ratelimit.EstimateRequestTokensBreakdown(ratelimit.TokenEstimateInput{
+			Messages:  request.Messages,
+			Tools:     request.Tools,
+			MaxTokens: request.reservedOutputTokens(),
+		})
+		estimatedTokens := estimate.TotalTokens
 		rateResult, err := h.rateLimit.CheckAndDeduct(ctx, apiKeyContext, estimatedTokens)
 		if err != nil {
 			if errors.Is(err, ratelimit.ErrRateLimitExceeded) {
 				h.logger.Warn(ctx, observability.StageRateLimit, "rate limit exceeded",
 					slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
 					slog.Int("estimated_tokens", estimatedTokens),
+					slog.Int("estimated_prompt_tokens", estimate.PromptTokens),
+					slog.Int("estimated_tool_tokens", estimate.ToolTokens),
+					slog.Int("estimated_output_tokens", estimate.OutputTokens),
 				)
 				w.Header().Set("Retry-After", "60")
 				writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "Rate limit exceeded for this API key")
@@ -198,6 +207,9 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		h.logger.Info(ctx, observability.StageRateLimit, "rate limit passed",
 			slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
 			slog.Int("estimated_tokens", estimatedTokens),
+			slog.Int("estimated_prompt_tokens", estimate.PromptTokens),
+			slog.Int("estimated_tool_tokens", estimate.ToolTokens),
+			slog.Int("estimated_output_tokens", estimate.OutputTokens),
 		)
 	}
 
