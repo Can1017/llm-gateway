@@ -1,6 +1,7 @@
 package com.arkgateway.billing.aggregate;
 
 import com.arkgateway.billing.domain.BillingEvent;
+import com.arkgateway.billing.persistence.RequestLogWriter;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
@@ -19,7 +20,8 @@ public class RequestLogBuffer {
     private final AtomicLong lastEventMillis = new AtomicLong(System.currentTimeMillis());
 
     public boolean offer(BillingEvent event) {
-        if (event == null || !StringUtils.hasText(event.traceId()) || !StringUtils.hasText(event.eventId())) {
+        String traceKey = RequestLogWriter.resolveTraceId(event);
+        if (event == null || !StringUtils.hasText(traceKey) || !StringUtils.hasText(event.eventId())) {
             return false;
         }
         boolean accepted;
@@ -33,7 +35,7 @@ public class RequestLogBuffer {
                 if (activeBuffer.get() != buffer) {
                     continue;
                 }
-                accepted = buffer.pendingByTraceId.putIfAbsent(event.traceId().trim(), event) == null;
+                accepted = buffer.pendingByTraceId.putIfAbsent(traceKey, event) == null;
                 break;
             } finally {
                 buffer.exit();

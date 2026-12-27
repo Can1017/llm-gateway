@@ -7,7 +7,9 @@ import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.event.EventListener;
 import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.event.ListenerContainerIdleEvent;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
@@ -40,7 +42,7 @@ public class BillingEventConsumer {
 
         if (!StringUtils.hasText(record.value())) {
             log.warn("skip empty billing kafka record partition={} offset={}", record.partition(), record.offset());
-            billingOffsetTracker.record(record);
+            billingAggregator.recordSkippedOffset(record, "empty_payload");
             return;
         }
 
@@ -48,13 +50,24 @@ public class BillingEventConsumer {
             BillingEvent event = objectMapper.readValue(record.value(), BillingEvent.class);
             if (!StringUtils.hasText(event.eventId())) {
                 log.warn("skip billing event without eventId partition={} offset={}", record.partition(), record.offset());
+                billingAggregator.recordSkippedOffset(record, "missing_event_id");
+            } else if (!event.isBillable()) {
+                log.warn("audit-only non-billable event eventId={} billingState={} usageStatus={} responseComplete={}",
+                        event.eventId(), event.billingState(), event.usageStatus(), event.responseComplete());
+                billingAggregator.recordAuditOnly(event, record);
             } else {
-                billingAggregator.accumulate(event);
+                billingAggregator.accumulate(event, record);
             }
         } catch (Exception ex) {
             log.error("failed to consume billing event partition={} offset={}", record.partition(), record.offset(), ex);
+            billingAggregator.recordSkippedOffset(record, "deserialization_error");
         }
+    }
 
-        billingOffsetTracker.record(record);
+    @EventListener
+    public void onIdle(ListenerContainerIdleEvent event) {
+        if (event.getConsumer() != null) {
+            billingOffsetTracker.tryCommitOnConsumerThread(event.getConsumer());
+        }
     }
 }

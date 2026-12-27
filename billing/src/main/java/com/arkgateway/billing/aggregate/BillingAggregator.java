@@ -1,13 +1,14 @@
 package com.arkgateway.billing.aggregate;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.common.TopicPartition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -29,9 +30,10 @@ public class BillingAggregator {
     private final BillingFlushService flushService;
     private final BillingOffsetTracker offsetTracker;
     private final RequestLogBuffer requestLogBuffer;
-    private final AtomicReference<AggregateBuffer> activeBuffer =
-            new AtomicReference<>(new AggregateBuffer());
+    private final ReentrantLock batchLock = new ReentrantLock();
+    private final Object flushLock = new Object();
     private final AtomicLong pendingEvents = new AtomicLong();
+    private ActiveBatch activeBatch = new ActiveBatch();
 
     public BillingAggregator(
             BillingProperties properties,
@@ -46,6 +48,10 @@ public class BillingAggregator {
     }
 
     public boolean accumulate(BillingEvent event) {
+        return accumulate(event, null);
+    }
+
+    public boolean accumulate(BillingEvent event, ConsumerRecord<?, ?> record) {
         AggregateKey key = new AggregateKey(
                 event.tenantId(),
                 event.apiKeyId(),
@@ -54,109 +60,194 @@ public class BillingAggregator {
                 BillingTime.dateHourUtc(event.timestamp())
         );
 
-        AggregateBuffer buffer;
-        WindowAccumulator accumulator;
-        while (true) {
-            buffer = activeBuffer.get();
-            if (!buffer.tryEnter()) {
-                Thread.onSpinWait();
-                continue;
+        boolean added;
+        boolean shouldFlush;
+        batchLock.lock();
+        try {
+            WindowAccumulator accumulator = activeBatch.map.computeIfAbsent(key, ignored -> new WindowAccumulator());
+            added = accumulator.accumulate(event);
+            if (added) {
+                pendingEvents.incrementAndGet();
+            } else {
+                log.debug("skip duplicate billing event eventId={}", event.eventId());
             }
-            try {
-                if (activeBuffer.get() != buffer) {
-                    continue;
-                }
-                accumulator = buffer.map.computeIfAbsent(key, ignored -> new WindowAccumulator());
-                if (!accumulator.accumulate(event)) {
-                    log.debug("skip duplicate billing event eventId={}", event.eventId());
-                    return false;
-                }
-                break;
-            } finally {
-                buffer.exit();
-            }
+            requestLogBuffer.offer(event);
+            recordOffsetLocked(record);
+            shouldFlush = shouldFlushByCapacityLocked();
+        } finally {
+            batchLock.unlock();
         }
-        requestLogBuffer.offer(event);
 
-        long pending = pendingEvents.incrementAndGet();
-        maybeFlushByCapacity(buffer.map.size(), pending);
-        return true;
+        if (shouldFlush) {
+            flushAll("capacity-threshold");
+        }
+        return added;
     }
 
-    public synchronized void flushAll(String reason) {
-        AggregateBuffer buffer = sealAndSwapActiveBuffer();
-        ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot = buffer.map;
-        List<BillingEvent> requestLogEvents = requestLogBuffer.drain();
-        long snapshotEventCount = countEvents(snapshot);
-        pendingEvents.updateAndGet(current -> Math.max(0, current - snapshotEventCount));
-        if (snapshot.isEmpty() && requestLogEvents.isEmpty()) {
+    public void recordAuditOnly(BillingEvent event) {
+        recordAuditOnly(event, null);
+    }
+
+    public void recordAuditOnly(BillingEvent event, ConsumerRecord<?, ?> record) {
+        if (event == null && record == null) {
             return;
         }
-        log.info("billing flush triggered reason={} keys={} requestLogs={}",
-                reason, snapshot.size(), requestLogEvents.size());
-        var offsetsSnapshot = offsetTracker.snapshotPending();
+        boolean shouldFlush;
+        batchLock.lock();
         try {
-            flushService.flushSnapshot(snapshot, requestLogEvents, offsetsSnapshot);
-        } catch (RuntimeException ex) {
-            restoreFailedSnapshot(snapshot, requestLogEvents, snapshotEventCount);
-            log.error("billing flush failed and snapshot restored reason={} keys={} requestLogs={}",
-                    reason, snapshot.size(), requestLogEvents.size(), ex);
+            if (event != null) {
+                requestLogBuffer.offer(event);
+            }
+            recordOffsetLocked(record);
+            if (event == null && record != null) {
+                activeBatch.hasOffsetOnly = true;
+                activeBatch.lastOffsetOnlyMillis = System.currentTimeMillis();
+            }
+            shouldFlush = shouldFlushByCapacityLocked();
+        } finally {
+            batchLock.unlock();
+        }
+
+        if (shouldFlush) {
+            flushAll("capacity-threshold");
+        }
+    }
+
+    public void recordSkippedOffset(ConsumerRecord<?, ?> record, String reason) {
+        if (record == null) {
+            return;
+        }
+        batchLock.lock();
+        try {
+            recordOffsetLocked(record);
+            activeBatch.hasOffsetOnly = true;
+            activeBatch.lastOffsetOnlyMillis = System.currentTimeMillis();
+            log.warn("recorded skipped kafka record offset for isolation reason={} topic={} partition={} offset={}",
+                    reason, record.topic(), record.partition(), record.offset());
+        } finally {
+            batchLock.unlock();
+        }
+    }
+
+    public void flushAll(String reason) {
+        synchronized (flushLock) {
+            ActiveBatch sealedBatch;
+            List<BillingEvent> requestLogEvents;
+            Map<TopicPartition, Long> batchOffsets;
+            long snapshotEventCount;
+
+            batchLock.lock();
+            try {
+                sealedBatch = activeBatch;
+                activeBatch = new ActiveBatch();
+                requestLogEvents = requestLogBuffer.drain();
+                snapshotEventCount = countEvents(sealedBatch.map);
+                pendingEvents.updateAndGet(current -> Math.max(0, current - snapshotEventCount));
+                batchOffsets = Map.copyOf(sealedBatch.offsets);
+            } finally {
+                batchLock.unlock();
+            }
+
+            if (sealedBatch.map.isEmpty() && requestLogEvents.isEmpty() && batchOffsets.isEmpty()) {
+                return;
+            }
+            log.info("billing flush triggered reason={} keys={} requestLogs={} offsetPartitions={}",
+                    reason, sealedBatch.map.size(), requestLogEvents.size(), batchOffsets.size());
+            try {
+                flushService.flushSnapshot(sealedBatch.map, requestLogEvents, batchOffsets);
+            } catch (RuntimeException ex) {
+                restoreFailedSnapshot(sealedBatch.map, requestLogEvents, batchOffsets);
+                log.error("billing flush failed and snapshot restored reason={} keys={} requestLogs={} offsetPartitions={}",
+                        reason, sealedBatch.map.size(), requestLogEvents.size(), batchOffsets.size(), ex);
+            }
         }
     }
 
     public void flushIfStale() {
-        long maxIdleMillis = properties.getAggregate().getMaxIdleMillis();
-        boolean requestLogStale = requestLogBuffer.isStale(maxIdleMillis);
-        ConcurrentHashMap<AggregateKey, WindowAccumulator> map = activeBuffer.get().map;
-        if (map.isEmpty()) {
-            if (requestLogStale) {
-                flushAll("idle-timeout");
-            }
-            return;
+        boolean stale;
+        batchLock.lock();
+        try {
+            long maxIdleMillis = properties.getAggregate().getMaxIdleMillis();
+            long now = System.currentTimeMillis();
+            boolean requestLogStale = requestLogBuffer.isStale(maxIdleMillis);
+            boolean billingStale = !activeBatch.map.isEmpty() && activeBatch.map.values().stream()
+                    .anyMatch(acc -> now - acc.getLastEventMillis() >= maxIdleMillis);
+            boolean offsetOnlyStale = activeBatch.hasOffsetOnly && !activeBatch.offsets.isEmpty()
+                    && now - activeBatch.lastOffsetOnlyMillis >= maxIdleMillis;
+            stale = billingStale || requestLogStale || offsetOnlyStale;
+        } finally {
+            batchLock.unlock();
         }
-
-        long now = System.currentTimeMillis();
-        boolean billingStale = map.values().stream()
-                .anyMatch(acc -> now - acc.getLastEventMillis() >= maxIdleMillis);
-        if (billingStale || requestLogStale) {
+        if (stale) {
             flushAll("idle-timeout");
         }
     }
 
     public int activeKeyCount() {
-        return activeBuffer.get().map.size();
+        batchLock.lock();
+        try {
+            return activeBatch.map.size();
+        } finally {
+            batchLock.unlock();
+        }
     }
 
     public long pendingEventCount() {
         return pendingEvents.get();
     }
 
-    private void maybeFlushByCapacity(int keyCount, long pending) {
-        BillingProperties.Aggregate aggregate = properties.getAggregate();
-        if (keyCount >= aggregate.getMaxKeys()
-                || pending >= aggregate.getMaxPendingEvents()
-                || requestLogBuffer.size() >= aggregate.getMaxPendingEvents()) {
-            flushAll("capacity-threshold");
+    private void recordOffsetLocked(ConsumerRecord<?, ?> record) {
+        if (record == null) {
+            return;
         }
+        TopicPartition partition = new TopicPartition(record.topic(), record.partition());
+        activeBatch.offsets.merge(partition, record.offset() + 1, Math::max);
+        offsetTracker.record(record);
+    }
+
+    private boolean shouldFlushByCapacityLocked() {
+        BillingProperties.Aggregate aggregate = properties.getAggregate();
+        return activeBatch.map.size() >= aggregate.getMaxKeys()
+                || pendingEvents.get() >= aggregate.getMaxPendingEvents()
+                || requestLogBuffer.size() >= aggregate.getMaxPendingEvents();
     }
 
     private void restoreFailedSnapshot(
             ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot,
             List<BillingEvent> requestLogEvents,
-            long snapshotEventCount
+            Map<TopicPartition, Long> batchOffsets
     ) {
-        for (Map.Entry<AggregateKey, WindowAccumulator> entry : snapshot.entrySet()) {
-            WindowAccumulator.AccumulatorSnapshot failedSnapshot = entry.getValue().snapshot();
-            if (failedSnapshot.requestCount() <= 0) {
-                continue;
+        batchLock.lock();
+        try {
+            long actuallyRestored = 0;
+            for (Map.Entry<AggregateKey, WindowAccumulator> entry : snapshot.entrySet()) {
+                WindowAccumulator.AccumulatorSnapshot failedSnapshot = entry.getValue().snapshot();
+                if (failedSnapshot.requestCount() <= 0) {
+                    continue;
+                }
+                WindowAccumulator current = activeBatch.map.get(entry.getKey());
+                if (current == null) {
+                    activeBatch.map.put(entry.getKey(), entry.getValue());
+                    actuallyRestored += failedSnapshot.requestCount();
+                } else {
+                    actuallyRestored += current.mergeSnapshot(failedSnapshot);
+                }
             }
-            activeBuffer.get().map.merge(entry.getKey(), entry.getValue(), (current, failed) -> {
-                current.mergeSnapshot(failedSnapshot);
-                return current;
-            });
+            if (actuallyRestored > 0) {
+                pendingEvents.addAndGet(actuallyRestored);
+            }
+            requestLogBuffer.offerAll(requestLogEvents);
+            if (!batchOffsets.isEmpty()) {
+                batchOffsets.forEach((partition, offset) ->
+                        activeBatch.offsets.merge(partition, offset, Math::max));
+                if (activeBatch.map.isEmpty() && requestLogBuffer.size() == 0) {
+                    activeBatch.hasOffsetOnly = true;
+                    activeBatch.lastOffsetOnlyMillis = System.currentTimeMillis();
+                }
+            }
+        } finally {
+            batchLock.unlock();
         }
-        pendingEvents.addAndGet(snapshotEventCount);
-        requestLogBuffer.offerAll(requestLogEvents);
     }
 
     private long countEvents(ConcurrentHashMap<AggregateKey, WindowAccumulator> snapshot) {
@@ -166,57 +257,10 @@ public class BillingAggregator {
                 .sum();
     }
 
-    private AggregateBuffer sealAndSwapActiveBuffer() {
-        while (true) {
-            AggregateBuffer current = activeBuffer.get();
-            if (!current.seal()) {
-                Thread.onSpinWait();
-                continue;
-            }
-
-            AggregateBuffer next = new AggregateBuffer();
-            if (activeBuffer.compareAndSet(current, next)) {
-                current.awaitNoWriters();
-                return current;
-            }
-
-            current.unseal();
-        }
-    }
-
-    private static final class AggregateBuffer {
+    private static final class ActiveBatch {
         private final ConcurrentHashMap<AggregateKey, WindowAccumulator> map = new ConcurrentHashMap<>();
-        private final AtomicBoolean sealed = new AtomicBoolean();
-        private final AtomicInteger inFlightWriters = new AtomicInteger();
-
-        private boolean tryEnter() {
-            if (sealed.get()) {
-                return false;
-            }
-            inFlightWriters.incrementAndGet();
-            if (sealed.get()) {
-                inFlightWriters.decrementAndGet();
-                return false;
-            }
-            return true;
-        }
-
-        private void exit() {
-            inFlightWriters.decrementAndGet();
-        }
-
-        private boolean seal() {
-            return sealed.compareAndSet(false, true);
-        }
-
-        private void unseal() {
-            sealed.set(false);
-        }
-
-        private void awaitNoWriters() {
-            while (inFlightWriters.get() > 0) {
-                Thread.onSpinWait();
-            }
-        }
+        private final Map<TopicPartition, Long> offsets = new HashMap<>();
+        private boolean hasOffsetOnly;
+        private long lastOffsetOnlyMillis;
     }
 }

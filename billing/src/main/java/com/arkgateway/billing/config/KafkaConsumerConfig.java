@@ -33,6 +33,8 @@ public class KafkaConsumerConfig {
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(billingConsumerFactory);
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL);
+        // Emit idle events so offsets requested by the async flush scheduler commit even when traffic stops.
+        factory.getContainerProperties().setIdleEventInterval(1000L);
         return factory;
     }
 }

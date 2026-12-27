@@ -20,4 +20,10 @@ public record ModelPriceSnapshot(
     public boolean enabled() {
         return status == null || status == 1;
     }
+
+    public boolean hasRequiredPrices() {
+        return enabled()
+                && promptPricePer1m != null && promptPricePer1m >= 0
+                && completionPricePer1m != null && completionPricePer1m >= 0;
+    }
 }

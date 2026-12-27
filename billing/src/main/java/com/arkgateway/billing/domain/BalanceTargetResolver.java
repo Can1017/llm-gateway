@@ -16,4 +16,16 @@ public final class BalanceTargetResolver {
         }
         return new BalanceTarget("tenant", key.tenantId());
     }
+
+    public static BalanceTarget resolve(BillingEvent event) {
+        String scope = event.billingScope();
+        if ("USER".equalsIgnoreCase(scope)) {
+            long userId = event.userId() != null ? event.userId() : 0L;
+            if (userId <= 0) {
+                throw new IllegalStateException("USER billing scope requires userId for eventId=" + event.eventId());
+            }
+            return new BalanceTarget("user", userId);
+        }
+        return new BalanceTarget("tenant", event.tenantId());
+    }
 }

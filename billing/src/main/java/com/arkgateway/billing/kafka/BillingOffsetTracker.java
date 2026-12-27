@@ -11,7 +11,6 @@ import org.springframework.stereotype.Component;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Tracks consumed offsets and commits them only on the Kafka listener thread.
@@ -23,7 +22,7 @@ public class BillingOffsetTracker {
     private static final Logger log = LoggerFactory.getLogger(BillingOffsetTracker.class);
 
     private final ConcurrentHashMap<TopicPartition, Long> pendingOffsets = new ConcurrentHashMap<>();
-    private final AtomicReference<Map<TopicPartition, Long>> requestedCommit = new AtomicReference<>();
+    private final Map<TopicPartition, Long> requestedCommit = new HashMap<>();
 
     public void record(ConsumerRecord<?, ?> record) {
         TopicPartition partition = new TopicPartition(record.topic(), record.partition());
@@ -36,27 +35,42 @@ public class BillingOffsetTracker {
 
     /**
      * Called from flush/shutdown threads after a successful billing flush.
+     * Merges monotonically so concurrent/older requests never roll back higher committed targets.
      */
-    public void requestCommit(Map<TopicPartition, Long> offsets) {
+    public synchronized void requestCommit(Map<TopicPartition, Long> offsets) {
         if (offsets == null || offsets.isEmpty()) {
             return;
         }
-        requestedCommit.set(Map.copyOf(offsets));
+        offsets.forEach((partition, offset) -> {
+            if (partition != null && offset != null) {
+                requestedCommit.merge(partition, offset, Math::max);
+            }
+        });
         log.debug("requested kafka offset commit partitions={}", offsets.size());
     }
 
     /**
      * Must run on the Kafka listener thread only.
+     * Keeps pending commit targets intact if commitSync fails so subsequent idle/poll retries.
      */
     public void tryCommitOnConsumerThread(Consumer<?, ?> consumer) {
-        Map<TopicPartition, Long> toCommit = requestedCommit.getAndSet(null);
-        if (toCommit == null || toCommit.isEmpty()) {
-            return;
+        Map<TopicPartition, Long> toCommit;
+        synchronized (this) {
+            if (requestedCommit.isEmpty()) {
+                return;
+            }
+            toCommit = Map.copyOf(requestedCommit);
         }
 
         Map<TopicPartition, OffsetAndMetadata> commits = new HashMap<>();
         toCommit.forEach((partition, offset) -> commits.put(partition, new OffsetAndMetadata(offset)));
         consumer.commitSync(commits);
+
+        synchronized (this) {
+            toCommit.forEach((partition, committedOffset) ->
+                    requestedCommit.computeIfPresent(partition,
+                            (ignored, current) -> current <= committedOffset ? null : current));
+        }
         log.info("committed kafka offsets partitions={}", commits.size());
     }
 }

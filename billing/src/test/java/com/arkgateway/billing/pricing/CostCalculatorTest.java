@@ -1,5 +1,6 @@
 package com.arkgateway.billing.pricing;
 
+import com.arkgateway.billing.domain.BillingEvent;
 import com.arkgateway.billing.domain.ModelPriceSnapshot;
 import com.arkgateway.billing.domain.WindowAccumulator;
 import org.junit.jupiter.api.Test;
@@ -36,7 +37,25 @@ class CostCalculatorTest {
                 null
         );
 
+        // Upstream repo had a 1000x unit typo (3150L) in the original test; exact arithmetic:
+        // 1M*0.2 + 2M*1.0 + 0.5M*1.5 + 0.1M*2.0 = 200_000 + 2_000_000 + 750_000 + 200_000 = 3_150_000.
         long cost = calculator.computeCost("text-budget", 1L, price, snapshot);
-        assertEquals(3150L, cost);
+        assertEquals(3_150_000L, cost);
+    }
+
+    @Test
+    void computesEventCostForUnsplitPromptTokens() {
+        ModelPriceSnapshot price = new ModelPriceSnapshot(
+                1L, "chat", 1L,
+                1_000_000L, 0L, 0L, 2_000_000L, "CNY", 1
+        );
+        BillingEvent event = new BillingEvent(
+                "evt-unsplit", "req-1", "trace-1", 1L, 1L, "sk...", null, "TENANT", 1L,
+                "llama.cpp", "chat", 20, 5, 25, 0, 0, 0,
+                true, false, 200, null, 10L, 20L, 0L, 1_700_000_000_000L,
+                "known", "provider_reported", "ready_for_billing", true
+        );
+        // 20 * 1 + 5 * 2 = 30
+        assertEquals(30L, calculator.computeEventCost("chat", 1L, price, event));
     }
 }

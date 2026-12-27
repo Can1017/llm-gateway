@@ -37,7 +37,7 @@ public class RequestLogWriter {
         }
 
         int[][] results = jdbcTemplate.batchUpdate(INSERT_SQL, events, events.size(), (ps, event) -> {
-            ps.setString(1, event.traceId());
+            ps.setString(1, resolveTraceId(event));
             ps.setString(2, blankToNull(event.requestId()));
             ps.setLong(3, event.tenantId());
             ps.setLong(4, event.apiKeyId());
@@ -47,15 +47,15 @@ public class RequestLogWriter {
             ps.setString(8, blankToNull(event.upstreamProvider()));
             ps.setInt(9, event.streaming() ? 1 : 0);
             ps.setInt(10, event.failover() ? 1 : 0);
-            ps.setInt(11, Math.max(0, event.promptTokens()));
-            ps.setInt(12, Math.max(0, event.completionTokens()));
+            ps.setInt(11, event.safePromptTokens());
+            ps.setInt(12, event.safeCompletionTokens());
             ps.setInt(13, Math.max(0, event.totalTokens()));
             if (event.httpStatus() != null) {
                 ps.setInt(14, event.httpStatus());
             } else {
                 ps.setNull(14, java.sql.Types.INTEGER);
             }
-            ps.setString(15, blankToNull(event.errorCode()));
+            ps.setString(15, resolveErrorCode(event));
             if (event.ttfbMs() != null) {
                 ps.setInt(16, Math.toIntExact(Math.min(Integer.MAX_VALUE, event.ttfbMs())));
             } else {
@@ -78,6 +78,49 @@ public class RequestLogWriter {
             }
         }
         log.info("request log batch write completed events={} inserted={}", events.size(), inserted);
+    }
+
+    public void markConflictErrorCode(String traceId, String errorCode) {
+        if (!StringUtils.hasText(traceId) || !StringUtils.hasText(errorCode)) {
+            return;
+        }
+        String code = errorCode.length() > 64 ? errorCode.substring(0, 64) : errorCode;
+        jdbcTemplate.update(
+                "UPDATE request_log SET error_code = ? WHERE trace_id = ? AND error_code IS NULL",
+                code, traceId.trim()
+        );
+    }
+
+    public static String resolveTraceId(BillingEvent event) {
+        if (event == null) {
+            return null;
+        }
+        if (StringUtils.hasText(event.traceId())) {
+            String trimmed = event.traceId().trim();
+            return trimmed.length() > 64 ? trimmed.substring(0, 64) : trimmed;
+        }
+        if (StringUtils.hasText(event.eventId())) {
+            String synth = "evt:" + event.eventId().trim();
+            return synth.length() > 64 ? synth.substring(0, 64) : synth;
+        }
+        return null;
+    }
+
+    private String resolveErrorCode(BillingEvent event) {
+        String existing = blankToNull(event.errorCode());
+        if (existing != null) {
+            return existing;
+        }
+        if (event.isBillable()) {
+            return null;
+        }
+        if (event.hasPricingBreakdownMissing()) {
+            return "pending_reconcile:usage_detail_incomplete";
+        }
+        String state = event.billingState() == null ? "non_billable" : event.billingState().trim();
+        String reason = event.usageReason() == null ? "unspecified" : event.usageReason().trim();
+        String combined = state + ":" + reason;
+        return combined.length() > 64 ? combined.substring(0, 64) : combined;
     }
 
     private String blankToNull(String value) {

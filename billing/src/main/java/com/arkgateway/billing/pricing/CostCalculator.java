@@ -1,5 +1,6 @@
 package com.arkgateway.billing.pricing;
 
+import com.arkgateway.billing.domain.BillingEvent;
 import com.arkgateway.billing.domain.ModelPriceSnapshot;
 import com.arkgateway.billing.domain.WindowAccumulator;
 import org.springframework.stereotype.Component;
@@ -17,6 +18,26 @@ public class CostCalculator {
         cost += scaledCost(snapshot.promptCacheMissTokens(), price.promptPricePer1m());
         cost += scaledCost(snapshot.promptCacheWriteTokens(), price.promptPriceCacheWritePer1m());
         cost += scaledCost(snapshot.completionTokens(), price.completionPricePer1m());
+        return cost;
+    }
+
+    public long computeEventCost(String modelName, long channelId, ModelPriceSnapshot price, BillingEvent event) {
+        if (price == null || !price.hasRequiredPrices()) {
+            throw new IllegalStateException("model price unavailable or incomplete for model=" + modelName + " channelId=" + channelId);
+        }
+        if (event.promptCacheHitTokens() > 0
+                && (price.promptPriceCacheHitPer1m() == null || price.promptPriceCacheHitPer1m() < 0)) {
+            throw new IllegalStateException("cache-hit price missing for model=" + modelName + " channelId=" + channelId);
+        }
+        if (event.promptCacheWriteTokens() > 0
+                && (price.promptPriceCacheWritePer1m() == null || price.promptPriceCacheWritePer1m() < 0)) {
+            throw new IllegalStateException("cache-write price missing for model=" + modelName + " channelId=" + channelId);
+        }
+        long cost = 0;
+        cost += scaledCost(Math.max(0, event.promptCacheHitTokens()), price.promptPriceCacheHitPer1m());
+        cost += scaledCost(event.effectivePromptCacheMissTokens(), price.promptPricePer1m());
+        cost += scaledCost(Math.max(0, event.promptCacheWriteTokens()), price.promptPriceCacheWritePer1m());
+        cost += scaledCost(event.safeCompletionTokens(), price.completionPricePer1m());
         return cost;
     }
 

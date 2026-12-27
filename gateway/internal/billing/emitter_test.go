@@ -145,3 +145,34 @@ func TestEmitterIsolatesPendingReconcileFromBillingProducer(t *testing.T) {
 		t.Fatalf("auditProd got unexpected events: %+v", auditProd.Events)
 	}
 }
+
+func TestTotalOnlyUsageRoutesToAuditProducer(t *testing.T) {
+	ctx, _, _ := observability.BeginRequest(context.Background(), "req-total-only")
+	apiKey := auth.ApiKeyContext{ApiKeyId: 1, TenantId: 304, BillingScope: "TENANT"}
+	ev := NewEvent(ctx, apiKey, "only-total", true, "mock", &sse.Stats{
+		ChannelID:           2,
+		TotalTokens:         25,
+		UsageStatus:         sse.UsageStatusKnown,
+		UsageReason:         sse.UsageReasonProviderReported,
+		UsageDetailComplete: false,
+		ResponseComplete:    true,
+		Committed:           true,
+	})
+	if ev.BillingState != BillingStatePendingReconcile {
+		t.Fatalf("BillingState = %q, want %q", ev.BillingState, BillingStatePendingReconcile)
+	}
+	if ev.UsageReason != "usage_detail_incomplete" {
+		t.Fatalf("UsageReason = %q, want usage_detail_incomplete", ev.UsageReason)
+	}
+
+	billingProd := &LogProducer{}
+	auditProd := &LogProducer{}
+	emitter := NewEmitterWithProducers(billingProd, auditProd, observability.NopLogger(), 0)
+	emitter.deliver(ctx, ev)
+	if len(billingProd.Events) != 0 {
+		t.Fatalf("expected total-only event excluded from billingProd, got %+v", billingProd.Events)
+	}
+	if len(auditProd.Events) != 1 || auditProd.Events[0].EventID != ev.EventID {
+		t.Fatalf("expected total-only event in auditProd, got %+v", auditProd.Events)
+	}
+}

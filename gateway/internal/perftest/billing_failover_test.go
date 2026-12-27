@@ -34,9 +34,9 @@ func TestBillingAfterFailover(t *testing.T) {
 	defer primary.Close()
 	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Accept") == "text/event-stream" {
-			io.WriteString(w, "data: {\"usage\":{\"total_tokens\":7}}\n\ndata: [DONE]\n\n")
+			io.WriteString(w, "data: {\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3,\"total_tokens\":7}}\n\ndata: [DONE]\n\n")
 		} else {
-			io.WriteString(w, `{"usage":{"total_tokens":7}}`)
+			io.WriteString(w, `{"usage":{"prompt_tokens":4,"completion_tokens":3,"total_tokens":7}}`)
 		}
 	}))
 	defer backup.Close()

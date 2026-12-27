@@ -1,19 +1,28 @@
 package com.arkgateway.billing.persistence;
 
 import com.arkgateway.billing.domain.BatchRow;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.util.ArrayList;
 import java.util.List;
 
 @Component
 public class BillingLedgerWriter {
 
-    private final BillingLedgerRepository billingLedgerRepository;
+    private static final String INSERT_SQL = """
+            INSERT IGNORE INTO billing_ledger (
+                ledger_no, ledger_type, tenant_id, api_key_id, channel_id,
+                model_name, date_hour, prompt_tokens, completion_tokens, total_tokens,
+                prompt_cache_hit_tokens, prompt_cache_miss_tokens, prompt_cache_write_tokens,
+                request_count, cost_units, balance_entity_type, balance_entity_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """;
 
-    public BillingLedgerWriter(BillingLedgerRepository billingLedgerRepository) {
-        this.billingLedgerRepository = billingLedgerRepository;
+    private final JdbcTemplate jdbcTemplate;
+
+    public BillingLedgerWriter(JdbcTemplate jdbcTemplate) {
+        this.jdbcTemplate = jdbcTemplate;
     }
 
     @Transactional
@@ -21,36 +30,27 @@ public class BillingLedgerWriter {
         if (rows == null || rows.isEmpty()) {
             return;
         }
-        List<BillingLedger> entities = new ArrayList<>(rows.size());
-        for (BatchRow row : rows) {
-            entities.add(toEntity(row));
-        }
-        billingLedgerRepository.saveAll(entities);
-    }
-
-    private BillingLedger toEntity(BatchRow row) {
-        var key = row.aggregateKey();
-        var snapshot = row.snapshot();
-        var target = row.balanceTarget();
-
-        BillingLedger ledger = new BillingLedger();
-        ledger.setLedgerNo(row.ledgerNo());
-        ledger.setLedgerType("AGGREGATE");
-        ledger.setTenantId(key.tenantId());
-        ledger.setApiKeyId(key.apiKeyId());
-        ledger.setChannelId(key.channelId());
-        ledger.setModelName(key.modelName());
-        ledger.setDateHour(key.dateHour());
-        ledger.setPromptTokens(snapshot.totalPromptTokens());
-        ledger.setCompletionTokens(snapshot.completionTokens());
-        ledger.setTotalTokens(snapshot.totalTokens());
-        ledger.setPromptCacheHitTokens(snapshot.promptCacheHitTokens());
-        ledger.setPromptCacheMissTokens(snapshot.promptCacheMissTokens());
-        ledger.setPromptCacheWriteTokens(snapshot.promptCacheWriteTokens());
-        ledger.setRequestCount(snapshot.requestCount());
-        ledger.setCostUnits(row.costUnits());
-        ledger.setBalanceEntityType(target.entityType().equalsIgnoreCase("user") ? "USER" : "TENANT");
-        ledger.setBalanceEntityId(target.entityId());
-        return ledger;
+        jdbcTemplate.batchUpdate(INSERT_SQL, rows, rows.size(), (ps, row) -> {
+            var key = row.aggregateKey();
+            var snapshot = row.snapshot();
+            var target = row.balanceTarget();
+            ps.setString(1, row.ledgerNo());
+            ps.setString(2, "AGGREGATE");
+            ps.setLong(3, key.tenantId());
+            ps.setLong(4, key.apiKeyId());
+            ps.setLong(5, key.channelId());
+            ps.setString(6, key.modelName());
+            ps.setString(7, key.dateHour());
+            ps.setLong(8, snapshot.totalPromptTokens());
+            ps.setLong(9, snapshot.completionTokens());
+            ps.setLong(10, snapshot.totalTokens());
+            ps.setLong(11, snapshot.promptCacheHitTokens());
+            ps.setLong(12, snapshot.promptCacheMissTokens());
+            ps.setLong(13, snapshot.promptCacheWriteTokens());
+            ps.setLong(14, snapshot.requestCount());
+            ps.setLong(15, row.costUnits());
+            ps.setString(16, target.entityType().equalsIgnoreCase("user") ? "USER" : "TENANT");
+            ps.setLong(17, target.entityId());
+        });
     }
 }

@@ -102,9 +102,14 @@ func NewEvent(ctx context.Context, apiKey auth.ApiKeyContext, model string, stre
 		if stats.EstimatedTokens > 0 {
 			event.EstimatedTokens = stats.EstimatedTokens
 		}
-		// Only mark ready_for_billing when usage is valid AND the response completed cleanly.
-		if stats.UsageStatus == sse.UsageStatusKnown && stats.ResponseComplete {
+		// Only mark ready_for_billing when usage is valid, has pricing breakdown, AND response completed cleanly.
+		if stats.UsageStatus == sse.UsageStatusKnown && stats.UsageDetailComplete && stats.ResponseComplete {
 			event.BillingState = BillingStateReadyForBilling
+		} else if stats.UsageStatus == sse.UsageStatusKnown && !stats.UsageDetailComplete {
+			event.BillingState = BillingStatePendingReconcile
+			if event.UsageReason == "" || event.UsageReason == sse.UsageReasonProviderReported {
+				event.UsageReason = "usage_detail_incomplete"
+			}
 		} else if stats.UsageStatus != "" {
 			event.BillingState = BillingStatePendingReconcile
 		}
