@@ -54,21 +54,10 @@ func (p *Proxy) ProxyChatCompletions(
 	r *http.Request,
 	input Input,
 ) (*Stats, error) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		return nil, ErrStreamingUnsupported
 	}
-
-	return p.failoverLoop(ctx, w, r, input, func(
-		attemptCtx context.Context,
-		writer http.ResponseWriter,
-		request *http.Request,
-		body []byte,
-		route router.ChannelRoute,
-		_ http.Flusher,
-	) (*attemptStats, error) {
-		return p.streamOnce(attemptCtx, writer, request, flusher, body, route)
-	}, true)
+	return p.failoverLoop(ctx, w, r, input, p.streamOnce, true)
 }
 
 func (p *Proxy) ProxySyncChatCompletions(
@@ -112,160 +101,129 @@ func (p *Proxy) resolveRoute(
 	return route, err
 }
 
-func isFailoverEligible(err error) bool {
-	return errors.Is(err, ErrFirstChunkTimeout) || errors.Is(err, ErrUpstreamUnavailable)
-}
-
 func (p *Proxy) streamOnce(
 	parentCtx context.Context,
 	w http.ResponseWriter,
 	r *http.Request,
-	flusher http.Flusher,
 	body []byte,
 	route router.ChannelRoute,
 ) (*attemptStats, error) {
 	attemptCtx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
-
-	go func() {
-		select {
-		case <-r.Context().Done():
-			cancel()
-		case <-attemptCtx.Done():
-		}
-	}()
+	stopWatching := context.AfterFunc(r.Context(), cancel)
+	defer stopWatching()
 
 	upstreamReq, err := buildUpstreamRequest(attemptCtx, body, route, true)
 	if err != nil {
 		return nil, err
 	}
 
-	upstreamResp, err := doUpstreamWithConnectTimeout(p.client, upstreamReq, route.ConnectTimeoutMs)
+	// Bound the entire wait through the first complete data event. A deadline
+	// on upstreamReq itself would also interrupt a healthy long-running tail.
+	started := time.Now()
+	var timer *time.Timer
+	if route.FirstChunkTimeoutMs > 0 {
+		timer = time.AfterFunc(time.Duration(route.FirstChunkTimeoutMs)*time.Millisecond, cancel)
+		defer timer.Stop()
+	}
+
+	resp, err := doUpstreamWithConnectTimeout(p.client, upstreamReq, route.ConnectTimeoutMs)
+	var scanner *bufio.Scanner
+	var first event
+	if err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			err = fmt.Errorf("status=%d body=%s", resp.StatusCode, readUpstreamErrorBody(resp.Body))
+		} else {
+			scanner = bufio.NewScanner(resp.Body)
+			scanner.Buffer(nil, maxEventBytes)
+			for err == nil && first.data == "" {
+				first, err = readEvent(scanner)
+			}
+		}
+	}
+	expired := timer != nil && !timer.Stop()
+	if r.Context().Err() != nil {
+		return nil, ErrClientDisconnected
+	}
+	if parentCtx.Err() != nil {
+		return nil, parentCtx.Err()
+	}
+	if expired {
+		return nil, ErrFirstChunkTimeout
+	}
 	if err != nil {
-		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
-			return nil, ErrClientDisconnected
-		}
-		return nil, fmt.Errorf("upstream request failed: %w", err)
-	}
-	defer upstreamResp.Body.Close()
-
-	if upstreamResp.StatusCode != http.StatusOK {
-		detail := readUpstreamErrorBody(upstreamResp.Body)
-		if detail != "" {
-			return nil, fmt.Errorf("%w: status=%d body=%s", ErrUpstreamUnavailable, upstreamResp.StatusCode, detail)
-		}
-		return nil, fmt.Errorf("%w: status=%d", ErrUpstreamUnavailable, upstreamResp.StatusCode)
+		return nil, wrapUpstreamUnavailable(err)
 	}
 
-	firstChunkCtx, cancelFirstChunk := firstChunkContext(attemptCtx, route.FirstChunkTimeoutMs)
-	defer cancelFirstChunk()
+	stats := &attemptStats{UpstreamStatusCode: resp.StatusCode, TTFBMs: time.Since(started).Milliseconds()}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
 
-	reader := bufio.NewReader(upstreamResp.Body)
-	firstLineCh := make(chan lineResult, 1)
-	go func() {
-		line, readErr := reader.ReadString('\n')
-		select {
-		case firstLineCh <- lineResult{line: line, err: readErr}:
-		case <-firstChunkCtx.Done():
+	// Once committed, never switch providers or append a JSON error.
+	controller := http.NewResponseController(w)
+	for current := first; ; {
+		if _, err := io.WriteString(w, current.wire); err != nil {
+			return nil, fmt.Errorf("%w: write: %w", ErrClientDisconnected, err)
 		}
-	}()
-
-	stats := &attemptStats{UpstreamStatusCode: upstreamResp.StatusCode}
-	probeStartedAt := time.Now()
-
-	select {
-	case <-firstChunkCtx.Done():
+		if err := controller.Flush(); err != nil {
+			return nil, fmt.Errorf("%w: flush: %w", ErrClientDisconnected, err)
+		}
 		if r.Context().Err() != nil {
 			return nil, ErrClientDisconnected
 		}
-		return nil, ErrFirstChunkTimeout
-	case result := <-firstLineCh:
-		if result.err != nil {
-			if errors.Is(result.err, io.EOF) {
-				return nil, ErrUpstreamUnavailable
-			}
-			if errors.Is(result.err, context.Canceled) && r.Context().Err() != nil {
-				return nil, ErrClientDisconnected
-			}
-			return nil, fmt.Errorf("read upstream first sse line: %w", result.err)
-		}
-		stats.TTFBMs = time.Since(probeStartedAt).Milliseconds()
-
-		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.WriteHeader(http.StatusOK)
-		flusher.Flush()
-
-		if err := writeSSELine(w, flusher, result.line); err != nil {
-			return nil, err
-		}
-		captureUsageFromLine(result.line, stats)
-
-		if isStreamDoneLine(result.line) {
-			return stats, nil
-		}
-
-		if err := forwardRemainingLines(attemptCtx, w, flusher, reader, stats); err != nil {
-			if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
-				return nil, ErrClientDisconnected
-			}
+		if err := parentCtx.Err(); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrStreamStarted, err)
 		}
-		return stats, nil
-	}
-}
-
-type lineResult struct {
-	line string
-	err  error
-}
-
-func forwardRemainingLines(
-	ctx context.Context,
-	w http.ResponseWriter,
-	flusher http.Flusher,
-	reader *bufio.Reader,
-	stats *attemptStats,
-) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
+		if current.data == "[DONE]" {
+			return stats, nil
 		}
-
-		line, err := reader.ReadString('\n')
+		if containsUsageField(current.data) {
+			captureUsageFromLine("data: "+current.data, stats)
+		}
+		current, err = readEvent(scanner)
+		if r.Context().Err() != nil {
+			return nil, ErrClientDisconnected
+		}
+		if parentCtx.Err() != nil {
+			return nil, fmt.Errorf("%w: %w", ErrStreamStarted, parentCtx.Err())
+		}
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			return fmt.Errorf("read upstream sse line: %w", err)
-		}
-
-		if err := writeSSELine(w, flusher, line); err != nil {
-			return err
-		}
-		captureUsageFromLine(line, stats)
-
-		if isStreamDoneLine(line) {
-			return nil
+			return nil, fmt.Errorf("%w: %w", ErrStreamStarted, err)
 		}
 	}
 }
 
-func writeSSELine(w http.ResponseWriter, flusher http.Flusher, line string) error {
-	if _, err := io.WriteString(w, line); err != nil {
-		return err
-	}
-	if !strings.HasSuffix(line, "\n") {
-		if _, err := io.WriteString(w, "\n"); err != nil {
-			return err
-		}
-	}
-	flusher.Flush()
-	return nil
+// Limit one event, including multi-line data and comments, not the entire stream.
+const maxEventBytes = 1 << 20
+
+type event struct {
+	wire string
+	data string
 }
 
-func isStreamDoneLine(line string) bool {
-	trimmed := strings.TrimSpace(line)
-	return trimmed == "data: [DONE]" || trimmed == "[DONE]"
+// Chat Completions uses blank-line-delimited SSE with LF or CRLF.
+// Never dispatch a partial event at EOF, even if its last line says [DONE].
+func readEvent(scanner *bufio.Scanner) (event, error) {
+	var wire, data strings.Builder
+	for scanner.Scan() {
+		line := scanner.Text()
+		if wire.Len()+len(line)+1 > maxEventBytes {
+			return event{}, errors.New("SSE event too large")
+		}
+		wire.WriteString(line)
+		wire.WriteByte('\n')
+		if line == "" {
+			return event{wire.String(), strings.TrimSpace(data.String())}, nil
+		}
+		if value, ok := strings.CutPrefix(line, "data:"); ok {
+			data.WriteString(strings.TrimPrefix(value, " "))
+			data.WriteByte('\n')
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return event{}, err
+	}
+	return event{}, io.ErrUnexpectedEOF
 }

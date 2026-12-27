@@ -22,7 +22,6 @@ type upstreamAttempt func(
 	r *http.Request,
 	body []byte,
 	route router.ChannelRoute,
-	flusher http.Flusher,
 ) (*attemptStats, error)
 
 func (p *Proxy) failoverLoop(
@@ -52,14 +51,10 @@ func (p *Proxy) failoverLoop(
 			stats.Failover = true
 		}
 
-		var flusher http.Flusher
-		if f, ok := w.(http.Flusher); ok {
-			flusher = f
-		}
-
-		attemptStats, err := attempt(ctx, w, r, input.Body, route, flusher)
+		attemptStats, err := attempt(ctx, w, r, input.Body, route)
 		if err == nil {
 			stats.ChannelID = route.ChannelID
+			stats.Provider = route.Provider
 			stats.TTFBMs = attemptStats.TTFBMs
 			stats.DurationMs = time.Since(startedAt).Milliseconds()
 			stats.applyAttemptStats(attemptStats)
@@ -82,25 +77,32 @@ func (p *Proxy) failoverLoop(
 			return stats, nil
 		}
 
-		if errors.Is(err, ErrClientDisconnected) {
+		// A committed response cannot be retried, but an interrupted upstream
+		// still counts against its channel. Client and local cancellations do not.
+		committed := errors.Is(err, ErrStreamStarted)
+		var reason circuitbreaker.FailureReason
+		switch {
+		case errors.Is(err, ErrClientDisconnected), ctx.Err() != nil, r.Context().Err() != nil:
+			return nil, err
+		case committed:
+			reason = circuitbreaker.FailureUpstreamStream
+		case errors.Is(err, ErrFirstChunkTimeout):
+			reason = circuitbreaker.FailureFirstChunkTimeout
+		case errors.Is(err, ErrUpstreamUnavailable):
+			reason = circuitbreaker.FailureUpstreamHTTP
+		default:
 			return nil, err
 		}
-		if !isFailoverEligible(err) {
+		if p.circuits != nil {
+			p.circuits.OnUpstreamFailure(route.ChannelID, reason)
+		}
+		if committed {
 			return nil, err
 		}
 
 		excluded = append(excluded, route.ChannelID)
 		if route.ModelType == config.ModelTypeCapability && route.RingIndex >= 0 {
 			failoverFromRingIndex = route.RingIndex
-		}
-		if p.circuits != nil {
-			reason := circuitbreaker.FailureUpstreamStream
-			if errors.Is(err, ErrFirstChunkTimeout) {
-				reason = circuitbreaker.FailureFirstChunkTimeout
-			} else if errors.Is(err, ErrUpstreamUnavailable) {
-				reason = circuitbreaker.FailureUpstreamHTTP
-			}
-			p.circuits.OnUpstreamFailure(route.ChannelID, reason)
 		}
 		if p.logger != nil {
 			p.logger.Warn(ctx, observability.StageFailover, "upstream attempt failed, retrying",
@@ -139,7 +141,6 @@ func (p *Proxy) syncOnce(
 	r *http.Request,
 	body []byte,
 	route router.ChannelRoute,
-	_ http.Flusher,
 ) (*attemptStats, error) {
 	attemptCtx, cancel := context.WithCancel(parentCtx)
 	defer cancel()

@@ -90,13 +90,6 @@ func readContext(parent context.Context, timeoutMs int) (context.Context, contex
 	return context.WithTimeout(parent, time.Duration(timeoutMs)*time.Millisecond)
 }
 
-func firstChunkContext(parent context.Context, timeoutMs int) (context.Context, context.CancelFunc) {
-	if timeoutMs <= 0 {
-		return parent, func() {}
-	}
-	return context.WithTimeout(parent, time.Duration(timeoutMs)*time.Millisecond)
-}
-
 func doUpstreamWithConnectTimeout(client *http.Client, req *http.Request, connectTimeoutMs int) (*http.Response, error) {
 	if connectTimeoutMs <= 0 {
 		return client.Do(req)

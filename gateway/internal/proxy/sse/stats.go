@@ -11,6 +11,7 @@ import (
 )
 
 type Stats struct {
+	Provider               string // Provider of the successful attempt, paired with ChannelID.
 	ChannelID              int64
 	Failover               bool
 	PrimaryChannelID       int64
