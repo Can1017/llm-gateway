@@ -191,8 +191,9 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ctx = ratelimit.WithReservation(ctx, ratelimit.Reservation{
-			ApiKeyID:     apiKeyContext.ApiKeyId,
-			RandomSuffix: rateResult.RandomSuffix,
+			ApiKeyID:        apiKeyContext.ApiKeyId,
+			RandomSuffix:    rateResult.RandomSuffix,
+			EstimatedTokens: estimatedTokens,
 		})
 		h.logger.Info(ctx, observability.StageRateLimit, "rate limit passed",
 			slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
@@ -204,6 +205,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if h.balancePrecheck != nil {
 		_, err = h.balancePrecheck.Check(ctx, apiKeyContext)
 		if err != nil {
+			h.releaseReservation(ctx, true)
 			if errors.Is(err, balance.ErrInsufficientBalance) {
 				h.logger.Warn(ctx, observability.StageBalance, "insufficient balance",
 					slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
@@ -235,6 +237,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if h.channelRouter != nil {
 		ctx, route, err = h.channelRouter.Route(ctx, routeRequest)
 		if err != nil {
+			h.releaseReservation(ctx, true)
 			switch {
 			case errors.Is(err, router.ErrModelNotRoutable):
 				writeOpenAIError(w, http.StatusNotFound, "model_not_found", "The model '"+request.Model+"' does not exist or is not available")
@@ -268,6 +271,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.sseProxy == nil || !hasRoute {
+		h.releaseReservation(ctx, true)
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Upstream proxy is not available")
 		return
 	}
@@ -281,8 +285,12 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if request.Stream {
 		stats, err := h.sseProxy.ProxyChatCompletions(ctx, w, r, proxyInput)
 		if err != nil {
+			partial, hasPartial := sse.PartialStatsFromError(err)
 			if errors.Is(err, sse.ErrClientDisconnected) {
 				h.logger.Info(ctx, observability.StageProxy, "client disconnected during stream")
+				if hasPartial {
+					h.logPendingAuditEvent(ctx, apiKeyContext, request.Model, request.Stream, partial, "client_disconnected")
+				}
 				return
 			}
 			if errors.Is(err, sse.ErrStreamStarted) {
@@ -290,14 +298,26 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 					slog.String("model", request.Model),
 					slog.String("error", err.Error()),
 				)
+				if hasPartial {
+					h.logPendingAuditEvent(ctx, apiKeyContext, request.Model, request.Stream, partial, "stream_interrupted")
+				}
 				return
 			}
 			if errors.Is(err, sse.ErrStreamingUnsupported) {
-				h.reconcileTPM(ctx, 0)
+				h.releaseReservation(ctx, true)
 				writeOpenAIError(w, http.StatusInternalServerError, "server_error", err.Error())
 				return
 			}
-			h.reconcileTPM(ctx, 0)
+			if hasPartial && (partial.HasUncertainAttempt || partial.UsageReason == sse.UsageReasonUpstreamTimeout || partial.UsageReason == sse.UsageReasonEmptyStream) {
+				// Local cancel/empty-EOF/timeout does not prove remote inference did not start; retain TPM and audit.
+				errorCode := partial.UsageReason
+				if errorCode == "" {
+					errorCode = "upstream_uncertain"
+				}
+				h.logPendingAuditEvent(ctx, apiKeyContext, request.Model, request.Stream, partial, errorCode)
+			} else {
+				h.releaseReservation(ctx, false)
+			}
 			h.logger.Error(ctx, observability.StageProxy, "sse proxy failed",
 				slog.String("model", request.Model),
 				slog.String("error", err.Error()),
@@ -311,11 +331,23 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	stats, err := h.sseProxy.ProxySyncChatCompletions(ctx, w, r, proxyInput)
 	if err != nil {
+		partial, hasPartial := sse.PartialStatsFromError(err)
 		if errors.Is(err, sse.ErrClientDisconnected) {
 			h.logger.Info(ctx, observability.StageProxy, "client disconnected during sync request")
+			if hasPartial {
+				h.logPendingAuditEvent(ctx, apiKeyContext, request.Model, request.Stream, partial, "client_disconnected")
+			}
 			return
 		}
-		h.reconcileTPM(ctx, 0)
+		if hasPartial && (partial.HasUncertainAttempt || partial.UsageReason == sse.UsageReasonUpstreamTimeout || partial.UsageReason == sse.UsageReasonEmptyStream) {
+			errorCode := partial.UsageReason
+			if errorCode == "" {
+				errorCode = "upstream_uncertain"
+			}
+			h.logPendingAuditEvent(ctx, apiKeyContext, request.Model, request.Stream, partial, errorCode)
+		} else {
+			h.releaseReservation(ctx, false)
+		}
 		h.logger.Error(ctx, observability.StageProxy, "sync proxy failed",
 			slog.String("model", request.Model),
 			slog.String("error", err.Error()),
@@ -350,6 +382,47 @@ func (h *Handler) reconcileTPM(ctx context.Context, actualTokens int) {
 	}
 }
 
+func (h *Handler) releaseReservation(ctx context.Context, releaseRPM bool) {
+	if h.rateLimit == nil {
+		return
+	}
+	reservation, ok := ratelimit.ReservationFromContext(ctx)
+	if !ok {
+		return
+	}
+	if err := h.rateLimit.ReleaseReservation(ctx, reservation.ApiKeyID, reservation.RandomSuffix, releaseRPM); err != nil {
+		h.logger.Warn(ctx, observability.StageRateLimit, "reservation release failed",
+			slog.Int64("api_key_id", reservation.ApiKeyID),
+			slog.Bool("release_rpm", releaseRPM),
+			slog.String("error", err.Error()),
+		)
+	}
+}
+
+func (h *Handler) logPendingAuditEvent(ctx context.Context, apiKey auth.ApiKeyContext, model string, streaming bool, stats *sse.Stats, errorCode string) {
+	event := billing.NewEvent(ctx, apiKey, model, streaming, stats.Provider, stats)
+	event.ErrorCode = errorCode
+	event.BillingState = billing.BillingStatePendingReconcile
+	h.logger.Warn(ctx, observability.StageBilling, "billing audit event pending reconcile",
+		slog.String("event_id", event.EventID),
+		slog.String("trace_id", event.TraceID),
+		slog.String("request_id", event.RequestID),
+		slog.Int64("api_key_id", event.APIKeyID),
+		slog.Int64("channel_id", event.ChannelID),
+		slog.String("model", event.ModelName),
+		slog.String("usage_status", event.UsageStatus),
+		slog.String("usage_reason", event.UsageReason),
+		slog.String("billing_state", event.BillingState),
+		slog.Int("estimated_tokens", event.EstimatedTokens),
+		slog.Int("attempt_count", event.AttemptCount),
+		slog.Bool("committed", event.Committed),
+		slog.String("error_code", event.ErrorCode),
+	)
+	if h.billingEmitter != nil {
+		h.billingEmitter.Emit(ctx, event)
+	}
+}
+
 func (h *Handler) logBillingEvent(ctx context.Context, apiKey auth.ApiKeyContext, model string, streaming bool, stats *sse.Stats) {
 	event := billing.NewEvent(ctx, apiKey, model, streaming, stats.Provider, stats)
 	h.logger.Info(ctx, observability.StageBilling, "billing event assembled",
@@ -361,6 +434,12 @@ func (h *Handler) logBillingEvent(ctx context.Context, apiKey auth.ApiKeyContext
 		slog.Int64("channel_id", event.ChannelID),
 		slog.String("model", event.ModelName),
 		slog.Int("total_tokens", event.TotalTokens),
+		slog.String("usage_status", event.UsageStatus),
+		slog.String("usage_reason", event.UsageReason),
+		slog.String("billing_state", event.BillingState),
+		slog.Int("estimated_tokens", event.EstimatedTokens),
+		slog.Int("attempt_count", event.AttemptCount),
+		slog.Bool("committed", event.Committed),
 		slog.Int("prompt_cache_hit_tokens", event.PromptCacheHitTokens),
 		slog.Int("prompt_cache_miss_tokens", event.PromptCacheMissTokens),
 		slog.Int("prompt_cache_write_tokens", event.PromptCacheWriteTokens),

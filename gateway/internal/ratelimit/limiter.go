@@ -15,6 +15,16 @@ const (
 	RedisRatePrefix     = "rate:apikey:"
 	SlidingWindowMillis = 60_000
 	KeyTTLSeconds       = 120
+	DoneTTLSeconds      = 300
+)
+
+type ReconcileStatus int
+
+const (
+	ReconcileExpiredZero ReconcileStatus = 0
+	ReconcileUpdated     ReconcileStatus = 1
+	ReconcileLatePenalty ReconcileStatus = 2
+	ReconcileDuplicate   ReconcileStatus = 3
 )
 
 var ErrRateLimitExceeded = errors.New("rate limit exceeded")
@@ -31,11 +41,17 @@ type Result struct {
 }
 
 type Limiter struct {
-	runner ScriptRunner
+	runner  ScriptRunner
+	scripts *scriptCache
+	now     func() time.Time
 }
 
 func NewLimiter(runner ScriptRunner) *Limiter {
-	return &Limiter{runner: runner}
+	return &Limiter{
+		runner:  runner,
+		scripts: newScriptCache(),
+		now:     time.Now,
+	}
 }
 
 func (l *Limiter) CheckAndDeduct(ctx context.Context, apiKeyCtx auth.ApiKeyContext, estimatedTokens int) (Result, error) {
@@ -46,18 +62,13 @@ func (l *Limiter) CheckAndDeduct(ctx context.Context, apiKeyCtx auth.ApiKeyConte
 		estimatedTokens = 1
 	}
 
-	sha, err := checkAndDeductScriptSHA(ctx, l.runner)
-	if err != nil {
-		return Result{}, fmt.Errorf("load rate limit script: %w", err)
-	}
-
 	randomSuffix, err := randomSuffixHex(8)
 	if err != nil {
 		return Result{}, fmt.Errorf("generate rate limit member suffix: %w", err)
 	}
 
-	nowMillis := time.Now().UnixMilli()
-	raw, err := l.runner.EvalSHA(ctx, sha, []string{
+	nowMillis := l.now().UnixMilli()
+	raw, err := l.evalScript(ctx, "check_and_deduct", checkAndDeductLua, []string{
 		rpmRedisKey(apiKeyCtx.ApiKeyId),
 		tpmRedisKey(apiKeyCtx.ApiKeyId),
 	}, apiKeyCtx.RateLimitPolicy.RpmLimit,
@@ -83,29 +94,58 @@ func (l *Limiter) CheckAndDeduct(ctx context.Context, apiKeyCtx auth.ApiKeyConte
 }
 
 func (l *Limiter) ReconcileTPM(ctx context.Context, apiKeyID int64, randomSuffix string, actualTokens int) error {
+	_, err := l.ReconcileTPMWithStatus(ctx, apiKeyID, randomSuffix, actualTokens)
+	return err
+}
+
+func (l *Limiter) ReconcileTPMWithStatus(ctx context.Context, apiKeyID int64, randomSuffix string, actualTokens int) (ReconcileStatus, error) {
 	if apiKeyID <= 0 || randomSuffix == "" {
-		return nil
+		return ReconcileExpiredZero, nil
 	}
 	if actualTokens < 0 {
 		actualTokens = 0
 	}
 
-	sha, err := reconcileTPMScriptSHA(ctx, l.runner)
-	if err != nil {
-		return fmt.Errorf("load tpm reconcile script: %w", err)
-	}
-
-	nowMillis := time.Now().UnixMilli()
-	_, err = l.runner.EvalSHA(ctx, sha, []string{
+	nowMillis := l.now().UnixMilli()
+	raw, err := l.evalScript(ctx, "reconcile_tpm", reconcileTPMLua, []string{
 		tpmRedisKey(apiKeyID),
+		tpmDoneRedisKey(apiKeyID),
 	}, randomSuffix,
 		actualTokens,
 		nowMillis,
 		SlidingWindowMillis,
 		KeyTTLSeconds,
+		DoneTTLSeconds*1000,
 	)
 	if err != nil {
-		return fmt.Errorf("execute tpm reconcile script: %w", err)
+		return ReconcileExpiredZero, fmt.Errorf("execute tpm reconcile script: %w", err)
+	}
+	status, _, err := parsePairInts(raw)
+	if err != nil {
+		return ReconcileExpiredZero, err
+	}
+	return ReconcileStatus(status), nil
+}
+
+func (l *Limiter) ReleaseReservation(ctx context.Context, apiKeyID int64, randomSuffix string, releaseRPM bool) error {
+	if apiKeyID <= 0 || randomSuffix == "" {
+		return nil
+	}
+	rpmFlag := 0
+	if releaseRPM {
+		rpmFlag = 1
+	}
+	nowMillis := l.now().UnixMilli()
+	_, err := l.evalScript(ctx, "release_reservation", releaseReservationLua, []string{
+		rpmRedisKey(apiKeyID),
+		tpmRedisKey(apiKeyID),
+	}, randomSuffix,
+		rpmFlag,
+		nowMillis,
+		SlidingWindowMillis,
+	)
+	if err != nil {
+		return fmt.Errorf("execute release reservation script: %w", err)
 	}
 	return nil
 }
@@ -118,6 +158,10 @@ func tpmRedisKey(apiKeyID int64) string {
 	return fmt.Sprintf("%s%d:tpm", RedisRatePrefix, apiKeyID)
 }
 
+func tpmDoneRedisKey(apiKeyID int64) string {
+	return fmt.Sprintf("%s%d:tpm:done", RedisRatePrefix, apiKeyID)
+}
+
 func randomSuffixHex(byteLength int) (string, error) {
 	buf := make([]byte, byteLength)
 	if _, err := rand.Read(buf); err != nil {
@@ -127,20 +171,28 @@ func randomSuffixHex(byteLength int) (string, error) {
 }
 
 func parseScriptResult(raw interface{}) (allowed bool, current int, err error) {
-	values, ok := raw.([]interface{})
-	if !ok || len(values) != 2 {
-		return false, 0, fmt.Errorf("unexpected rate limit script result: %#v", raw)
-	}
-
-	allowedInt, err := toInt(values[0])
+	allowedInt, current, err := parsePairInts(raw)
 	if err != nil {
-		return false, 0, fmt.Errorf("parse allowed flag: %w", err)
-	}
-	current, err = toInt(values[1])
-	if err != nil {
-		return false, 0, fmt.Errorf("parse current count: %w", err)
+		return false, 0, err
 	}
 	return allowedInt == 1, current, nil
+}
+
+func parsePairInts(raw interface{}) (first int, second int, err error) {
+	values, ok := raw.([]interface{})
+	if !ok || len(values) != 2 {
+		return 0, 0, fmt.Errorf("unexpected rate limit script result: %#v", raw)
+	}
+
+	first, err = toInt(values[0])
+	if err != nil {
+		return 0, 0, fmt.Errorf("parse first script value: %w", err)
+	}
+	second, err = toInt(values[1])
+	if err != nil {
+		return 0, 0, fmt.Errorf("parse second script value: %w", err)
+	}
+	return first, second, nil
 }
 
 func toInt(value interface{}) (int, error) {

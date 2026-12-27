@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -54,11 +55,13 @@ func main() {
 			log.Printf("config sync subscriber stopped: %v", err)
 		}
 	}()
+	injectStreamUsage := strings.EqualFold(os.Getenv("GATEWAY_INJECT_STREAM_USAGE"), "true")
 	sseProxy := sse.NewProxy(sse.Options{
-		Router:    channelRouter,
-		Circuits:  circuitRegistry,
-		Logger:    gatewayLogger,
-		RateLimit: rateLimiter,
+		Router:            channelRouter,
+		Circuits:          circuitRegistry,
+		Logger:            gatewayLogger,
+		RateLimit:         rateLimiter,
+		InjectStreamUsage: injectStreamUsage,
 	})
 
 	billingCfg := billing.LoadConfigFromEnv()

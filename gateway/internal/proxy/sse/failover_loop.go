@@ -39,27 +39,87 @@ func (p *Proxy) failoverLoop(
 	startedAt := time.Now()
 	useInitialRoute := input.InitialRoute.ChannelID > 0
 	failoverFromRingIndex := router.HashRingIndexUnset
+	var (
+		uncertainRecord *AttemptRecord
+		uncertainReason string
+		lastErr         error
+	)
+
+	finalizeFailure := func(err error, fallbackReason string) error {
+		stats.DurationMs = time.Since(startedAt).Milliseconds()
+		stats.UsageStatus = UsageStatusUnknown
+		if uncertainRecord != nil {
+			stats.HasUncertainAttempt = true
+			// Attribute uncertain failures (e.g. timeout on channel A followed by 503 on B) to channel A.
+			stats.ChannelID = uncertainRecord.ChannelID
+			stats.Provider = uncertainRecord.UpstreamProvider
+			stats.UsageReason = uncertainReason
+		} else if stats.UsageReason == "" {
+			stats.UsageReason = fallbackReason
+		}
+		return wrapAttemptError(err, stats)
+	}
 
 	for try := 0; try < 8; try++ {
 		route, err := p.resolveRoute(ctx, input, excluded, useInitialRoute, failoverFromRingIndex)
 		if err != nil {
-			return nil, err
+			if lastErr == nil {
+				return nil, err
+			}
+			return nil, finalizeFailure(err, UsageReasonUpstreamFailed)
 		}
 		useInitialRoute = false
+		stats.ChannelID = route.ChannelID
+		stats.Provider = route.Provider
 		stats.AttemptCount = try + 1
 		if try > 0 {
 			stats.Failover = true
 		}
 
+		attemptStart := time.Now()
 		attemptStats, err := attempt(ctx, w, r, input.Body, route)
+		attemptDur := time.Since(attemptStart).Milliseconds()
+
+		rec := AttemptRecord{
+			Attempt:          try + 1,
+			ChannelID:        route.ChannelID,
+			UpstreamProvider: route.Provider,
+			DurationMs:       attemptDur,
+		}
+		if attemptStats != nil {
+			rec.HTTPStatus = attemptStats.UpstreamStatusCode
+			rec.Committed = attemptStats.Committed
+			rec.UsageKnown = attemptStats.UsageKnown
+			rec.TotalTokens = attemptStats.TotalTokens
+		}
+
 		if err == nil {
-			stats.ChannelID = route.ChannelID
-			stats.Provider = route.Provider
+			rec.Outcome = "ok"
+			stats.Attempts = append(stats.Attempts, rec)
 			stats.TTFBMs = attemptStats.TTFBMs
 			stats.DurationMs = time.Since(startedAt).Milliseconds()
 			stats.applyAttemptStats(attemptStats)
 			stats.UpstreamStatusCode = attemptStats.UpstreamStatusCode
-			p.reconcileTPM(ctx, stats.TotalTokens)
+			if attemptStats.UsageKnown {
+				stats.UsageStatus = UsageStatusKnown
+				stats.UsageReason = UsageReasonProviderReported
+				stats.ReconcileStatus = p.reconcileTPM(ctx, stats.TotalTokens)
+			} else {
+				// Never coerce missing or invalid usage to zero; keep the Phase 1 reservation active.
+				stats.UsageStatus = UsageStatusUnknown
+				stats.UsageReason = UsageReasonMissingUsage
+				if attemptStats.SawInvalidUsage {
+					stats.UsageReason = UsageReasonInvalidUsage
+				}
+				stats.ReconcileStatus = "kept_reservation"
+				if p.logger != nil {
+					p.logger.Warn(ctx, observability.StageRateLimit, "upstream usage missing or invalid; keeping tpm reservation",
+						slog.Int64("channel_id", route.ChannelID),
+						slog.Bool("streaming", streaming),
+						slog.String("usage_reason", stats.UsageReason),
+					)
+				}
+			}
 			if p.circuits != nil {
 				p.circuits.OnUpstreamSuccess(route.ChannelID)
 			}
@@ -71,11 +131,22 @@ func (p *Proxy) failoverLoop(
 					slog.Int64("ttfb_ms", stats.TTFBMs),
 					slog.Int64("duration_ms", stats.DurationMs),
 					slog.Bool("streaming", streaming),
+					slog.String("usage_status", stats.UsageStatus),
+					slog.String("usage_reason", stats.UsageReason),
+					slog.String("reconcile_status", stats.ReconcileStatus),
 					slog.Int("total_tokens", stats.TotalTokens),
 				)
 			}
 			return stats, nil
 		}
+
+		lastErr = err
+		if attemptStats != nil {
+			stats.TTFBMs = attemptStats.TTFBMs
+			stats.UpstreamStatusCode = attemptStats.UpstreamStatusCode
+			stats.applyAttemptStats(attemptStats)
+		}
+		stats.DurationMs = time.Since(startedAt).Milliseconds()
 
 		// A committed response cannot be retried, but an interrupted upstream
 		// still counts against its channel. Client and local cancellations do not.
@@ -83,21 +154,71 @@ func (p *Proxy) failoverLoop(
 		var reason circuitbreaker.FailureReason
 		switch {
 		case errors.Is(err, ErrClientDisconnected), ctx.Err() != nil, r.Context().Err() != nil:
-			return nil, err
+			rec.Outcome = UsageReasonClientDisconnected
+			stats.Attempts = append(stats.Attempts, rec)
+			stats.UsageStatus = UsageStatusUnknown
+			stats.UsageReason = UsageReasonClientDisconnected
+			stats.HasUncertainAttempt = true
+			return nil, wrapAttemptError(err, stats)
 		case committed:
+			rec.Outcome = UsageReasonStreamInterrupted
+			stats.Attempts = append(stats.Attempts, rec)
 			reason = circuitbreaker.FailureUpstreamStream
-		case errors.Is(err, ErrFirstChunkTimeout):
+			stats.UsageStatus = UsageStatusUnknown
+			stats.UsageReason = UsageReasonStreamInterrupted
+			stats.HasUncertainAttempt = true
+			if p.circuits != nil {
+				p.circuits.OnUpstreamFailure(route.ChannelID, reason)
+			}
+			return nil, wrapAttemptError(err, stats)
+		case errors.Is(err, ErrFirstChunkTimeout), errors.Is(err, ErrUpstreamTimeout):
+			rec.Outcome = UsageReasonUpstreamTimeout
+			stats.Attempts = append(stats.Attempts, rec)
+			if uncertainRecord == nil {
+				copyRec := rec
+				uncertainRecord = &copyRec
+				uncertainReason = UsageReasonUpstreamTimeout
+			}
+			stats.HasUncertainAttempt = true
 			reason = circuitbreaker.FailureFirstChunkTimeout
-		case errors.Is(err, ErrUpstreamUnavailable):
+			if errors.Is(err, ErrUpstreamTimeout) {
+				reason = circuitbreaker.FailureUpstreamHTTP
+			}
+			stats.UsageStatus = UsageStatusUnknown
+			stats.UsageReason = UsageReasonUpstreamTimeout
+		case errors.Is(err, ErrUpstreamEmptyStream):
+			rec.Outcome = UsageReasonEmptyStream
+			stats.Attempts = append(stats.Attempts, rec)
+			if uncertainRecord == nil {
+				copyRec := rec
+				uncertainRecord = &copyRec
+				uncertainReason = UsageReasonEmptyStream
+			}
+			stats.HasUncertainAttempt = true
 			reason = circuitbreaker.FailureUpstreamHTTP
+			stats.UsageStatus = UsageStatusUnknown
+			stats.UsageReason = UsageReasonEmptyStream
+		case errors.Is(err, ErrUpstreamUnavailable):
+			rec.Outcome = UsageReasonUpstreamFailed
+			stats.Attempts = append(stats.Attempts, rec)
+			if attemptStats != nil && attemptStats.UpstreamAccepted && uncertainRecord == nil {
+				copyRec := rec
+				uncertainRecord = &copyRec
+				uncertainReason = UsageReasonUpstreamFailed
+				stats.HasUncertainAttempt = true
+			}
+			reason = circuitbreaker.FailureUpstreamHTTP
+			stats.UsageStatus = UsageStatusUnknown
+			stats.UsageReason = UsageReasonUpstreamFailed
 		default:
-			return nil, err
+			rec.Outcome = UsageReasonUpstreamFailed
+			stats.Attempts = append(stats.Attempts, rec)
+			stats.UsageStatus = UsageStatusUnknown
+			stats.UsageReason = UsageReasonUpstreamFailed
+			return nil, finalizeFailure(err, UsageReasonUpstreamFailed)
 		}
 		if p.circuits != nil {
 			p.circuits.OnUpstreamFailure(route.ChannelID, reason)
-		}
-		if committed {
-			return nil, err
 		}
 
 		excluded = append(excluded, route.ChannelID)
@@ -115,23 +236,37 @@ func (p *Proxy) failoverLoop(
 		}
 	}
 
-	return nil, ErrFailoverExhausted
+	return nil, finalizeFailure(ErrFailoverExhausted, UsageReasonUpstreamFailed)
 }
 
-func (p *Proxy) reconcileTPM(ctx context.Context, actualTokens int) {
+func (p *Proxy) reconcileTPM(ctx context.Context, actualTokens int) string {
 	if p.rateLimit == nil {
-		return
+		return "disabled"
 	}
 	reservation, ok := ratelimit.ReservationFromContext(ctx)
 	if !ok {
-		return
+		return "no_reservation"
 	}
-	if err := p.rateLimit.ReconcileTPM(ctx, reservation.ApiKeyID, reservation.RandomSuffix, actualTokens); err != nil && p.logger != nil {
-		p.logger.Warn(ctx, observability.StageRateLimit, "tpm reconcile failed",
-			slog.Int64("api_key_id", reservation.ApiKeyID),
-			slog.Int("actual_tokens", actualTokens),
-			slog.String("error", err.Error()),
-		)
+	status, err := p.rateLimit.ReconcileTPMWithStatus(ctx, reservation.ApiKeyID, reservation.RandomSuffix, actualTokens)
+	if err != nil {
+		if p.logger != nil {
+			p.logger.Warn(ctx, observability.StageRateLimit, "tpm reconcile failed",
+				slog.Int64("api_key_id", reservation.ApiKeyID),
+				slog.Int("actual_tokens", actualTokens),
+				slog.String("error", err.Error()),
+			)
+		}
+		return "failed"
+	}
+	switch status {
+	case ratelimit.ReconcileUpdated:
+		return "updated"
+	case ratelimit.ReconcileLatePenalty:
+		return "late_penalty"
+	case ratelimit.ReconcileDuplicate:
+		return "duplicate"
+	default:
+		return "expired_zero"
 	}
 }
 
@@ -167,9 +302,17 @@ func (p *Proxy) syncOnce(
 		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
 			return nil, ErrClientDisconnected
 		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: %w", ErrUpstreamTimeout, err)
+		}
 		return nil, wrapUpstreamUnavailable(err)
 	}
 	defer upstreamResp.Body.Close()
+
+	stats := &attemptStats{UpstreamStatusCode: upstreamResp.StatusCode}
+	if upstreamResp.StatusCode == http.StatusOK {
+		stats.UpstreamAccepted = true
+	}
 
 	readCtx, cancelRead := readContext(attemptCtx, route.ReadTimeoutMs)
 	defer cancelRead()
@@ -177,23 +320,22 @@ func (p *Proxy) syncOnce(
 	responseBody, err := readAllWithContext(readCtx, upstreamResp.Body, maxUpstreamResponseBytes)
 	if err != nil {
 		if r.Context().Err() != nil {
-			return nil, ErrClientDisconnected
+			return stats, ErrClientDisconnected
 		}
 		if isReadTimeout(err) {
-			return nil, wrapUpstreamUnavailable(err)
+			return stats, fmt.Errorf("%w: %w", ErrUpstreamTimeout, err)
 		}
-		return nil, fmt.Errorf("read upstream response body: %w", err)
+		return stats, fmt.Errorf("read upstream response body: %w", err)
 	}
 
-	stats := &attemptStats{UpstreamStatusCode: upstreamResp.StatusCode}
 	stats.TTFBMs = time.Since(startedAt).Milliseconds()
 
 	if upstreamResp.StatusCode != http.StatusOK {
 		detail := strings.TrimSpace(string(responseBody))
 		if detail != "" {
-			return nil, fmt.Errorf("%w: status=%d body=%s", ErrUpstreamUnavailable, upstreamResp.StatusCode, detail)
+			return stats, fmt.Errorf("%w: status=%d body=%s", ErrUpstreamUnavailable, upstreamResp.StatusCode, detail)
 		}
-		return nil, fmt.Errorf("%w: status=%d", ErrUpstreamUnavailable, upstreamResp.StatusCode)
+		return stats, fmt.Errorf("%w: status=%d", ErrUpstreamUnavailable, upstreamResp.StatusCode)
 	}
 
 	captureUsageFromJSONBody(responseBody, stats)
@@ -202,10 +344,12 @@ func (p *Proxy) syncOnce(
 	if contentType == "" {
 		contentType = "application/json"
 	}
+	stats.Committed = true
 	w.Header().Set("Content-Type", contentType)
 	w.WriteHeader(upstreamResp.StatusCode)
 	if _, err := w.Write(responseBody); err != nil {
-		return nil, err
+		return stats, fmt.Errorf("%w: write: %w", ErrClientDisconnected, err)
 	}
+	stats.ResponseComplete = true
 	return stats, nil
 }

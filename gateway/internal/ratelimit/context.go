@@ -6,10 +6,11 @@ import (
 
 type reservationKey struct{}
 
-// Reservation carries Phase 1 correlation data for Phase 2 TPM reconcile.
+// Reservation carries Phase 1 correlation data for Phase 2 TPM reconcile and auditing.
 type Reservation struct {
-	ApiKeyID     int64
-	RandomSuffix string
+	ApiKeyID        int64
+	RandomSuffix    string
+	EstimatedTokens int
 }
 
 func WithReservation(ctx context.Context, reservation Reservation) context.Context {

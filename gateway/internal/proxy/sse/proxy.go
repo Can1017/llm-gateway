@@ -19,6 +19,8 @@ import (
 var (
 	ErrStreamingUnsupported = errors.New("streaming is not supported by the HTTP server")
 	ErrFirstChunkTimeout    = errors.New("upstream first chunk timeout")
+	ErrUpstreamTimeout      = errors.New("upstream timeout")
+	ErrUpstreamEmptyStream  = errors.New("upstream closed stream before first event")
 	ErrClientDisconnected   = errors.New("client disconnected")
 	ErrFailoverExhausted    = errors.New("upstream failover exhausted")
 	ErrUpstreamUnavailable  = errors.New("upstream unavailable")
@@ -27,11 +29,12 @@ var (
 )
 
 type Proxy struct {
-	client    *http.Client
-	router    *router.Router
-	circuits  circuitObserver
-	rateLimit *ratelimit.Limiter
-	logger    requestLogger
+	client            *http.Client
+	router            *router.Router
+	circuits          circuitObserver
+	rateLimit         *ratelimit.Limiter
+	logger            requestLogger
+	injectStreamUsage bool
 }
 
 func NewProxy(opts Options) *Proxy {
@@ -40,11 +43,12 @@ func NewProxy(opts Options) *Proxy {
 		lg = observability.NopLogger()
 	}
 	return &Proxy{
-		client:    newUpstreamClient(),
-		router:    opts.Router,
-		circuits:  opts.Circuits,
-		rateLimit: opts.RateLimit,
-		logger:    lg,
+		client:            newUpstreamClient(),
+		router:            opts.Router,
+		circuits:          opts.Circuits,
+		rateLimit:         opts.RateLimit,
+		logger:            lg,
+		injectStreamUsage: opts.InjectStreamUsage,
 	}
 }
 
@@ -113,12 +117,9 @@ func (p *Proxy) streamOnce(
 	stopWatching := context.AfterFunc(r.Context(), cancel)
 	defer stopWatching()
 
-	upstreamReq, err := buildUpstreamRequest(attemptCtx, body, route, true)
-	if err != nil {
-		return nil, err
-	}
+	upstreamBody, injectedUsage := prepareStreamBody(body, p.injectStreamUsage)
 
-	// Bound the entire wait through the first complete data event. A deadline
+	// Bound the entire wait through the first forwardable data event. A deadline
 	// on upstreamReq itself would also interrupt a healthy long-running tail.
 	started := time.Now()
 	var timer *time.Timer
@@ -127,36 +128,86 @@ func (p *Proxy) streamOnce(
 		defer timer.Stop()
 	}
 
-	resp, err := doUpstreamWithConnectTimeout(p.client, upstreamReq, route.ConnectTimeoutMs)
-	var scanner *bufio.Scanner
-	var first event
-	if err == nil {
-		defer resp.Body.Close()
+	stats := &attemptStats{}
+	var (
+		resp    *http.Response
+		scanner *bufio.Scanner
+		first   event
+		err     error
+	)
+
+	for {
+		var upstreamReq *http.Request
+		upstreamReq, err = buildUpstreamRequest(attemptCtx, upstreamBody, route, true)
+		if err != nil {
+			return nil, err
+		}
+		resp, err = doUpstreamWithConnectTimeout(p.client, upstreamReq, route.ConnectTimeoutMs)
+		if err != nil {
+			break
+		}
+		stats.UpstreamStatusCode = resp.StatusCode
+		// Controlled fallback: if our injected include_usage was rejected with HTTP 400
+		// before generation began, retry the same channel once with the original body.
+		if injectedUsage && resp.StatusCode == http.StatusBadRequest {
+			_ = readUpstreamErrorBody(resp.Body)
+			_ = resp.Body.Close()
+			injectedUsage = false
+			upstreamBody = body
+			continue
+		}
 		if resp.StatusCode != http.StatusOK {
 			err = fmt.Errorf("status=%d body=%s", resp.StatusCode, readUpstreamErrorBody(resp.Body))
-		} else {
-			scanner = bufio.NewScanner(resp.Body)
-			scanner.Buffer(nil, maxEventBytes)
-			for err == nil && first.data == "" {
-				first, err = readEvent(scanner)
-			}
+			_ = resp.Body.Close()
+			resp = nil
+			break
 		}
+		stats.UpstreamAccepted = true
+		scanner = bufio.NewScanner(resp.Body)
+		scanner.Buffer(nil, maxEventBytes)
+		// Wait until the first forwardable event (skip heartbeats and injected usage-only frames)
+		// before stopping the first-event timer or committing HTTP 200.
+		for {
+			first, err = readEvent(scanner)
+			if err != nil {
+				break
+			}
+			if first.data == "" {
+				continue
+			}
+			if first.data != "[DONE]" && containsUsageField(first.data) {
+				captureUsageFromLine("data: "+first.data, stats)
+				if injectedUsage && isSyntheticUsageOnlyEvent(first.data) {
+					continue
+				}
+			}
+			break
+		}
+		break
 	}
-	expired := timer != nil && !timer.Stop()
-	if r.Context().Err() != nil {
-		return nil, ErrClientDisconnected
-	}
-	if parentCtx.Err() != nil {
-		return nil, parentCtx.Err()
-	}
-	if expired {
-		return nil, ErrFirstChunkTimeout
-	}
-	if err != nil {
-		return nil, wrapUpstreamUnavailable(err)
+	if resp != nil {
+		defer resp.Body.Close()
 	}
 
-	stats := &attemptStats{UpstreamStatusCode: resp.StatusCode, TTFBMs: time.Since(started).Milliseconds()}
+	expired := timer != nil && !timer.Stop()
+	if r.Context().Err() != nil {
+		return stats, ErrClientDisconnected
+	}
+	if parentCtx.Err() != nil {
+		return stats, parentCtx.Err()
+	}
+	if expired {
+		return stats, ErrFirstChunkTimeout
+	}
+	if err != nil {
+		if stats.UpstreamAccepted && errors.Is(err, io.ErrUnexpectedEOF) {
+			return stats, fmt.Errorf("%w: %w", ErrUpstreamEmptyStream, err)
+		}
+		return stats, wrapUpstreamUnavailable(err)
+	}
+
+	stats.TTFBMs = time.Since(started).Milliseconds()
+	stats.Committed = true
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
@@ -164,33 +215,47 @@ func (p *Proxy) streamOnce(
 	// Once committed, never switch providers or append a JSON error.
 	controller := http.NewResponseController(w)
 	for current := first; ; {
+		if current.data != "[DONE]" && containsUsageField(current.data) {
+			captureUsageFromLine("data: "+current.data, stats)
+			if injectedUsage && isSyntheticUsageOnlyEvent(current.data) {
+				current, err = readEvent(scanner)
+				if r.Context().Err() != nil {
+					return stats, ErrClientDisconnected
+				}
+				if parentCtx.Err() != nil {
+					return stats, fmt.Errorf("%w: %w", ErrStreamStarted, parentCtx.Err())
+				}
+				if err != nil {
+					return stats, fmt.Errorf("%w: %w", ErrStreamStarted, err)
+				}
+				continue
+			}
+		}
 		if _, err := io.WriteString(w, current.wire); err != nil {
-			return nil, fmt.Errorf("%w: write: %w", ErrClientDisconnected, err)
+			return stats, fmt.Errorf("%w: write: %w", ErrClientDisconnected, err)
 		}
 		if err := controller.Flush(); err != nil {
-			return nil, fmt.Errorf("%w: flush: %w", ErrClientDisconnected, err)
+			return stats, fmt.Errorf("%w: flush: %w", ErrClientDisconnected, err)
 		}
 		if r.Context().Err() != nil {
-			return nil, ErrClientDisconnected
+			return stats, ErrClientDisconnected
 		}
 		if err := parentCtx.Err(); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrStreamStarted, err)
+			return stats, fmt.Errorf("%w: %w", ErrStreamStarted, err)
 		}
 		if current.data == "[DONE]" {
+			stats.ResponseComplete = true
 			return stats, nil
-		}
-		if containsUsageField(current.data) {
-			captureUsageFromLine("data: "+current.data, stats)
 		}
 		current, err = readEvent(scanner)
 		if r.Context().Err() != nil {
-			return nil, ErrClientDisconnected
+			return stats, ErrClientDisconnected
 		}
 		if parentCtx.Err() != nil {
-			return nil, fmt.Errorf("%w: %w", ErrStreamStarted, parentCtx.Err())
+			return stats, fmt.Errorf("%w: %w", ErrStreamStarted, parentCtx.Err())
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrStreamStarted, err)
+			return stats, fmt.Errorf("%w: %w", ErrStreamStarted, err)
 		}
 	}
 }

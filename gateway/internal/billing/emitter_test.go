@@ -73,9 +73,10 @@ func TestEmitterProducesAsync(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(producer.Events) == 1 {
-			if producer.Events[0].EventID != "evt-1" {
-				t.Fatalf("event = %+v", producer.Events[0])
+		events := producer.Snapshot()
+		if len(events) == 1 {
+			if events[0].EventID != "evt-1" {
+				t.Fatalf("event = %+v", events[0])
 			}
 			return
 		}
@@ -126,5 +127,21 @@ func TestLogFallbackProducer(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Produce: %v", err)
+	}
+}
+
+func TestEmitterIsolatesPendingReconcileFromBillingProducer(t *testing.T) {
+	billingProd := &LogProducer{}
+	auditProd := &LogProducer{}
+	emitter := NewEmitterWithProducers(billingProd, auditProd, observability.NopLogger(), 0)
+
+	emitter.deliver(context.Background(), Event{EventID: "e-ready", BillingState: BillingStateReadyForBilling})
+	emitter.deliver(context.Background(), Event{EventID: "e-pending", BillingState: BillingStatePendingReconcile})
+
+	if len(billingProd.Events) != 1 || billingProd.Events[0].EventID != "e-ready" {
+		t.Fatalf("billingProd got unexpected events: %+v", billingProd.Events)
+	}
+	if len(auditProd.Events) != 1 || auditProd.Events[0].EventID != "e-pending" {
+		t.Fatalf("auditProd got unexpected events: %+v", auditProd.Events)
 	}
 }

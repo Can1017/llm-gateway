@@ -57,7 +57,43 @@ func TestCaptureUsageFromLineUpdatesAttemptStats(t *testing.T) {
 	stats := &attemptStats{}
 	captureUsageFromLine(`data: {"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15,"prompt_cache_hit_tokens":7,"prompt_cache_miss_tokens":5}}`, stats)
 
-	if stats.PromptCacheHitTokens != 7 || stats.PromptCacheMissTokens != 5 || stats.TotalTokens != 15 {
+	if !stats.UsageKnown || stats.PromptCacheHitTokens != 7 || stats.PromptCacheMissTokens != 5 || stats.TotalTokens != 15 {
 		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+func TestParseUsageExplicitZeroVsMissing(t *testing.T) {
+	zero, ok := parseUsageFromSSEPayload(`{"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}`)
+	if !ok || zero.TotalTokens != 0 || !zero.DetailComplete {
+		t.Fatalf("explicit zero usage should be known & detail-complete, got ok=%t usage=%+v", ok, zero)
+	}
+	for _, invalid := range []string{
+		`{"choices":[]}`,
+		`{"usage":null}`,
+		`{"usage":{}}`,
+		`{"usage":{"total_tokens":null}}`,
+		`{"usage":{"total_tokens":-5}}`,
+		`{"usage":{"prompt_tokens":20}}`,
+		`{"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":15}}`,
+	} {
+		if got, ok := parseUsageFromSSEPayload(invalid); ok {
+			t.Fatalf("invalid payload %s must return false, got %+v", invalid, got)
+		}
+	}
+	summed, ok := parseUsageFromSSEPayload(`{"usage":{"prompt_tokens":12,"completion_tokens":5}}`)
+	if !ok || summed.TotalTokens != 17 || !summed.DetailComplete {
+		t.Fatalf("expected prompt+completion sum=17, got ok=%t usage=%+v", ok, summed)
+	}
+	totalOnly, ok := parseUsageFromSSEPayload(`{"usage":{"total_tokens":25}}`)
+	if !ok || totalOnly.TotalTokens != 25 || totalOnly.DetailComplete {
+		t.Fatalf("expected total-only known with DetailComplete=false, got ok=%t usage=%+v", ok, totalOnly)
+	}
+
+	// Invalid usage frame must never overwrite an earlier valid reading.
+	stats := &attemptStats{}
+	captureUsageFromLine(`data: {"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`, stats)
+	captureUsageFromLine(`data: {"usage":{"total_tokens":-5}}`, stats)
+	if !stats.UsageKnown || stats.TotalTokens != 15 || !stats.SawInvalidUsage {
+		t.Fatalf("valid usage overwritten by invalid frame: %+v", stats)
 	}
 }
