@@ -63,6 +63,24 @@ class BillingContractTest {
     }
 
     @Test
+    void inconsistentCacheUsageGoesOnlyToAudit() {
+        var logs = new RequestLogBuffer();
+        var offsets = new BillingOffsetTracker();
+        var aggregator = new BillingAggregator(new BillingProperties(), mock(BillingFlushService.class), offsets, logs);
+        var consumer = new BillingEventConsumer(new ObjectMapper(), aggregator, offsets);
+        String payload = """
+                {"eventId":"bad-split","traceId":"tr-1","requestId":"req-1","tenantId":1,
+                 "apiKeyId":1,"channelId":1,"modelName":"chat","billingScope":"TENANT",
+                 "promptTokens":20,"completionTokens":5,"totalTokens":25,
+                 "promptCacheHitTokens":16,"promptCacheMissTokens":12,
+                 "billingState":"ready_for_billing","usageStatus":"known","responseComplete":true}
+                """;
+        consumer.consume(new ConsumerRecord<>("ark.billing.events", 0, 0L, "k", payload), mock(Consumer.class));
+        assertEquals(1, logs.size());
+        assertEquals(0, aggregator.pendingEventCount());
+    }
+
+    @Test
     void unsplitPromptTokensCountAsCacheMissInAccumulator() {
         WindowAccumulator acc = new WindowAccumulator();
         com.arkgateway.billing.domain.BillingEvent ev = new com.arkgateway.billing.domain.BillingEvent(

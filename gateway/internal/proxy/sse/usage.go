@@ -1,6 +1,9 @@
 package sse
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"math"
+)
 
 const (
 	UsageStatusKnown      = "known"
@@ -28,38 +31,39 @@ type tokenUsageStats struct {
 }
 
 type attemptStats struct {
-	TTFBMs                 int64
-	UsageKnown             bool
-	UsageDetailComplete    bool
-	SawInvalidUsage        bool
-	Committed              bool
-	ResponseComplete       bool
-	UpstreamAccepted       bool
-	PromptTokens           int
-	CompletionTokens       int
-	TotalTokens            int
-	PromptCacheHitTokens   int
-	PromptCacheMissTokens  int
-	PromptCacheWriteTokens int
-	UpstreamStatusCode     int
-	UpstreamRequestID      string
+	tokenUsageStats
+	TTFBMs             int64
+	UsageKnown         bool
+	SawInvalidUsage    bool
+	Committed          bool
+	ResponseComplete   bool
+	UpstreamAccepted   bool
+	UpstreamStatusCode int
+	UpstreamRequestID  string
 }
 
-func (s *attemptStats) applyUsage(usage tokenUsageStats) {
+// Null usage on an intermediate streaming chunk is not a reading. A later
+// non-null report supersedes earlier ones, including when it is malformed.
+func (s *attemptStats) captureUsage(payload string) {
+	usage, ok := parseUsageFromSSEPayload(payload)
+	if !ok {
+		var chunk struct {
+			Usage *json.RawMessage `json:"usage"`
+		}
+		if json.Unmarshal([]byte(payload), &chunk) != nil || chunk.Usage != nil {
+			s.SawInvalidUsage = true
+		}
+		return
+	}
+	s.tokenUsageStats = usage
 	s.UsageKnown = true
-	s.UsageDetailComplete = usage.DetailComplete
-	s.PromptTokens = usage.PromptTokens
-	s.CompletionTokens = usage.CompletionTokens
-	s.TotalTokens = usage.TotalTokens
-	s.PromptCacheHitTokens = usage.PromptCacheHitTokens
-	s.PromptCacheMissTokens = usage.PromptCacheMissTokens
-	s.PromptCacheWriteTokens = usage.PromptCacheWriteTokens
+	s.SawInvalidUsage = false
 }
 
 func (s *Stats) applyAttemptStats(attempt *attemptStats) {
 	s.Committed = attempt.Committed
 	s.ResponseComplete = attempt.ResponseComplete
-	s.UsageDetailComplete = attempt.UsageDetailComplete
+	s.UsageDetailComplete = attempt.DetailComplete
 	s.PromptTokens = attempt.PromptTokens
 	s.CompletionTokens = attempt.CompletionTokens
 	s.TotalTokens = attempt.TotalTokens
@@ -68,8 +72,23 @@ func (s *Stats) applyAttemptStats(attempt *attemptStats) {
 	s.PromptCacheWriteTokens = attempt.PromptCacheWriteTokens
 }
 
-func isNegativeIntPtr(v *int) bool {
-	return v != nil && *v < 0
+// A provider may expose the same count under multiple names. An explicit
+// zero is a value too, so conflicting aliases cannot be resolved by priority.
+func cacheCount(fields ...*int) (int, bool) {
+	var count *int
+	for _, field := range fields {
+		if field == nil {
+			continue
+		}
+		if count != nil && *count != *field {
+			return *count, false
+		}
+		count = field
+	}
+	if count == nil {
+		return 0, true
+	}
+	return *count, true
 }
 
 func parseUsageFromSSEPayload(payload string) (tokenUsageStats, bool) {
@@ -114,7 +133,7 @@ func parseUsageFromSSEPayload(payload string) (tokenUsageStats, bool) {
 		u.CacheCreationInputTokens,
 		cachedTokensPtr,
 	} {
-		if isNegativeIntPtr(p) {
+		if p != nil && *p < 0 {
 			return tokenUsageStats{}, false
 		}
 	}
@@ -131,51 +150,44 @@ func parseUsageFromSSEPayload(payload string) (tokenUsageStats, bool) {
 		completion = *u.CompletionTokens
 	}
 
+	// The billing consumer stores counts as signed 32-bit integers. Check
+	// before adding, including when the provider omits the total.
+	if prompt > math.MaxInt32-completion {
+		return tokenUsageStats{}, false
+	}
 	switch {
 	case hasTotal:
 		total = *u.TotalTokens
-		if hasPrompt && hasCompletion && total < prompt+completion {
+		if total > math.MaxInt32 || total < prompt+completion || (hasPrompt && hasCompletion && total != prompt+completion) {
 			return tokenUsageStats{}, false
 		}
 	case hasPrompt && hasCompletion:
 		total = prompt + completion
 	default:
-		// Reject empty {}, {"total_tokens": null}, or partial {"prompt_tokens": 20}.
 		return tokenUsageStats{}, false
 	}
 
+	hit, hitOK := cacheCount(u.PromptCacheHitTokens, u.CacheReadInputTokens, cachedTokensPtr)
+	write, writeOK := cacheCount(u.PromptCacheWriteTokens, u.CacheCreationInputTokens)
 	usage := tokenUsageStats{
-		PromptTokens:     prompt,
-		CompletionTokens: completion,
-		TotalTokens:      total,
-		DetailComplete:   hasPrompt && hasCompletion,
-	}
-	if u.PromptCacheHitTokens != nil {
-		usage.PromptCacheHitTokens = *u.PromptCacheHitTokens
+		PromptTokens:           prompt,
+		CompletionTokens:       completion,
+		TotalTokens:            total,
+		PromptCacheHitTokens:   hit,
+		PromptCacheWriteTokens: write,
 	}
 	if u.PromptCacheMissTokens != nil {
 		usage.PromptCacheMissTokens = *u.PromptCacheMissTokens
 	}
-	if u.PromptCacheWriteTokens != nil {
-		usage.PromptCacheWriteTokens = *u.PromptCacheWriteTokens
-	}
 
-	if usage.PromptCacheHitTokens == 0 {
-		switch {
-		case u.CacheReadInputTokens != nil && *u.CacheReadInputTokens > 0:
-			usage.PromptCacheHitTokens = *u.CacheReadInputTokens
-		case cachedTokensPtr != nil && *cachedTokensPtr > 0:
-			usage.PromptCacheHitTokens = *cachedTokensPtr
-		}
+	// For Chat Completions cache categories are parts of the prompt. A
+	// trusted total still reconciles TPM when the price breakdown is unsafe.
+	if !hitOK || !writeOK || hit > prompt || write > prompt-hit || usage.PromptCacheMissTokens > prompt-hit-write {
+		return usage, true
 	}
-	if usage.PromptCacheWriteTokens == 0 && u.CacheCreationInputTokens != nil && *u.CacheCreationInputTokens > 0 {
-		usage.PromptCacheWriteTokens = *u.CacheCreationInputTokens
-	}
-	if usage.PromptCacheMissTokens == 0 &&
-		usage.PromptTokens > 0 &&
-		(usage.PromptCacheHitTokens > 0 || usage.PromptCacheWriteTokens > 0) &&
-		usage.PromptCacheHitTokens+usage.PromptCacheWriteTokens < usage.PromptTokens {
-		usage.PromptCacheMissTokens = usage.PromptTokens - usage.PromptCacheHitTokens - usage.PromptCacheWriteTokens
+	usage.DetailComplete = hasPrompt && hasCompletion
+	if u.PromptCacheMissTokens == nil && (hit > 0 || write > 0) {
+		usage.PromptCacheMissTokens = prompt - hit - write
 	}
 
 	return usage, true
@@ -187,10 +199,5 @@ func captureUsageFromLine(line string, stats *attemptStats) {
 		return
 	}
 
-	usage, ok := parseUsageFromSSEPayload(payload)
-	if !ok {
-		stats.SawInvalidUsage = true
-		return
-	}
-	stats.applyUsage(usage)
+	stats.captureUsage(payload)
 }

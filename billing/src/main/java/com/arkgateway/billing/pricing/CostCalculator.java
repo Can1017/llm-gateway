@@ -22,6 +22,9 @@ public class CostCalculator {
     }
 
     public long computeEventCost(String modelName, long channelId, ModelPriceSnapshot price, BillingEvent event) {
+        if (!event.isBillable()) {
+            throw new IllegalArgumentException("cannot price a non-billable event");
+        }
         if (price == null || !price.hasRequiredPrices()) {
             throw new IllegalStateException("model price unavailable or incomplete for model=" + modelName + " channelId=" + channelId);
         }

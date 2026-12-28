@@ -87,6 +87,41 @@ func TestUsagePolicyExplicitZeroVsMissing(t *testing.T) {
 			wantStatus:    UsageStatusUnknown,
 			wantReason:    UsageReasonMissingUsage,
 		},
+		{
+			name:       "sync_excess_total",
+			payload:    `{"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":30}}`,
+			wantStatus: UsageStatusUnknown,
+			wantReason: UsageReasonInvalidUsage,
+		},
+		{
+			name:   "stream_contradictory_final_total",
+			stream: true,
+			payload: `data: {"choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}
+
+data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":30}}
+
+data: [DONE]
+
+`,
+			wantStatus: UsageStatusUnknown,
+			wantReason: UsageReasonInvalidUsage,
+		},
+		{
+			name:   "stream_null_placeholder_then_valid_usage",
+			stream: true,
+			payload: `data: {"choices":[{"delta":{"content":"hi"}}],"usage":null}
+
+data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}
+
+data: [DONE]
+
+`,
+			wantStatus:     UsageStatusKnown,
+			wantReason:     UsageReasonProviderReported,
+			wantReconcile:  1,
+			wantActual:     25,
+			wantTotalToken: 25,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

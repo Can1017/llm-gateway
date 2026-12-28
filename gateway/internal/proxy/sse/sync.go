@@ -64,11 +64,7 @@ func captureUsageFromJSONBody(body []byte, stats *attemptStats) {
 	if len(body) == 0 || !containsUsageField(string(body)) {
 		return
 	}
-	usage, ok := parseUsageFromSSEPayload(string(body))
-	if !ok {
-		return
-	}
-	stats.applyUsage(usage)
+	stats.captureUsage(string(body))
 }
 
 func wrapUpstreamUnavailable(err error) error {

@@ -97,3 +97,39 @@ func TestParseUsageExplicitZeroVsMissing(t *testing.T) {
 		t.Fatalf("valid usage overwritten by invalid frame: %+v", stats)
 	}
 }
+
+func TestUsageRejectsContradictoryTotals(t *testing.T) {
+	for _, payload := range []string{
+		`{"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":30}}`,
+		`{"usage":{"prompt_tokens":20,"total_tokens":19}}`,
+		`{"usage":{"completion_tokens":5,"total_tokens":4}}`,
+		`{"usage":{"prompt_tokens":9223372036854775807,"completion_tokens":1}}`,
+	} {
+		if u, ok := parseUsageFromSSEPayload(payload); ok {
+			t.Errorf("contradictory total accepted: %s -> %+v", payload, u)
+		}
+	}
+}
+
+func TestCacheBreakdownCannotInflateBillableInput(t *testing.T) {
+	for _, tc := range []struct {
+		fields   string
+		complete bool
+	}{
+		{`"prompt_tokens_details":{"cached_tokens":21}`, false},
+		{`"prompt_cache_hit_tokens":16,"prompt_cache_miss_tokens":12`, false},
+		{`"cache_read_input_tokens":12,"cache_creation_input_tokens":9`, false},
+		{`"prompt_cache_miss_tokens":9223372036854775807,"prompt_cache_hit_tokens":1`, false},
+		{`"prompt_cache_hit_tokens":1,"prompt_tokens_details":{"cached_tokens":21}`, false},
+		{`"prompt_cache_hit_tokens":0,"cache_read_input_tokens":3`, false},
+		{`"prompt_cache_write_tokens":2,"cache_creation_input_tokens":3`, false},
+		{`"prompt_cache_hit_tokens":16,"prompt_cache_miss_tokens":3,"prompt_cache_write_tokens":1`, true},
+		{`"prompt_cache_hit_tokens":20,"prompt_tokens_details":{"cached_tokens":20}`, true},
+		{`"prompt_cache_hit_tokens":5,"prompt_cache_miss_tokens":2`, true},
+	} {
+		u, ok := parseUsageFromSSEPayload(`{"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25,` + tc.fields + `}}`)
+		if !ok || u.TotalTokens != 25 || u.DetailComplete != tc.complete {
+			t.Errorf("cache fields %s: ok=%t usage=%+v", tc.fields, ok, u)
+		}
+	}
+}

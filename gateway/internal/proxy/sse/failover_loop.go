@@ -87,6 +87,11 @@ func (p *Proxy) failoverLoop(
 			DurationMs:       attemptDur,
 		}
 		if attemptStats != nil {
+			// Never settle an earlier partial reading after a contradictory final frame.
+			if attemptStats.SawInvalidUsage {
+				attemptStats.UsageKnown = false
+				attemptStats.tokenUsageStats = tokenUsageStats{}
+			}
 			rec.HTTPStatus = attemptStats.UpstreamStatusCode
 			rec.UpstreamRequestID = attemptStats.UpstreamRequestID
 			rec.Committed = attemptStats.Committed

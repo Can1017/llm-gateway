@@ -17,7 +17,7 @@ public record BillingEvent(
         String modelName,
         Integer promptTokens,
         Integer completionTokens,
-        int totalTokens,
+        Integer totalTokens,
         int promptCacheHitTokens,
         int promptCacheMissTokens,
         int promptCacheWriteTokens,
@@ -35,6 +35,16 @@ public record BillingEvent(
         Boolean responseComplete,
         Boolean usageDetailComplete
 ) {
+    // Older producers may omit the total. Only derive a missing total, never
+    // overwrite an explicit zero. Keep invalid messages readable for audit.
+    public BillingEvent {
+        if (totalTokens == null) {
+            long sum = (promptTokens == null ? 0L : promptTokens.longValue())
+                    + (completionTokens == null ? 0L : completionTokens.longValue());
+            totalTokens = sum >= 0 && sum <= Integer.MAX_VALUE ? (int) sum : 0;
+        }
+    }
+
     /**
      * Backward-compatible 25-arg constructor for legacy callers and tests.
      */
@@ -138,21 +148,20 @@ public record BillingEvent(
         if (Boolean.FALSE.equals(usageDetailComplete)) {
             return true;
         }
-        boolean legacy = isLegacyFormat();
-        if (!legacy && (promptTokens == null || completionTokens == null)) {
+        if (promptTokens == null && completionTokens == null) {
             return true;
         }
-        int p = safePromptTokens();
-        int c = safeCompletionTokens();
-        if (totalTokens > 0
-                && p == 0
-                && c == 0
-                && promptCacheHitTokens <= 0
-                && promptCacheMissTokens <= 0
-                && promptCacheWriteTokens <= 0) {
+        if (!isLegacyFormat() && (promptTokens == null || completionTokens == null)) {
             return true;
         }
-        return !legacy && totalTokens > 0 && (p + c) != totalTokens;
+        // Validate the reported values before safe* accessors can mask negatives.
+        if ((promptTokens != null && promptTokens < 0) || (completionTokens != null && completionTokens < 0)
+                || promptCacheHitTokens < 0 || promptCacheMissTokens < 0 || promptCacheWriteTokens < 0) {
+            return true;
+        }
+        long prompt = safePromptTokens();
+        long categorized = (long) promptCacheHitTokens + promptCacheMissTokens + promptCacheWriteTokens;
+        return categorized > prompt || prompt + safeCompletionTokens() != totalTokens;
     }
 
     /**

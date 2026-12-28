@@ -109,6 +109,7 @@ func TestUsageReconcileAndAuditFlow(t *testing.T) {
 
 	for _, tc := range []struct {
 		name            string
+		syncRequest     bool
 		body            string
 		wantBilling     string
 		wantUsageStatus string
@@ -143,6 +144,31 @@ func TestUsageReconcileAndAuditFlow(t *testing.T) {
 			wantReconcile:   0,
 			wantCommitted:   true,
 		},
+		{
+			name:            "cache_hit_exceeds_input_sync",
+			syncRequest:     true,
+			body:            `{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25,"prompt_tokens_details":{"cached_tokens":21}}}`,
+			wantBilling:     billing.BillingStatePendingReconcile,
+			wantUsageStatus: sse.UsageStatusKnown,
+			wantUsageReason: "usage_detail_incomplete",
+			wantReconcile:   1,
+			wantCommitted:   true,
+		},
+		{
+			name: "cache_sum_exceeds_input_stream",
+			body: `data: {"choices":[{"delta":{"content":"ok"}}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25,"prompt_cache_hit_tokens":16,"prompt_cache_miss_tokens":12}}
+
+data: [DONE]
+
+`,
+			wantBilling:     billing.BillingStatePendingReconcile,
+			wantUsageStatus: sse.UsageStatusKnown,
+			wantUsageReason: "usage_detail_incomplete",
+			wantReconcile:   1,
+			wantCommitted:   true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -161,8 +187,10 @@ func TestUsageReconcileAndAuditFlow(t *testing.T) {
 			routes := router.New(kv, nil)
 			sink := make(eventSink, 1)
 			auditSink := make(eventSink, 1)
-			h := openai.NewHandler(nil, kv, limiter, balance.NewPrecheck(kv), routes, sse.NewProxy(sse.Options{Router: routes, RateLimit: limiter}), billing.NewEmitterWithProducers(sink, auditSink, nil, 0))
-			req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"chat","max_tokens":24,"messages":[{"role":"user","content":"hi"}],"stream":true}`))
+			emitter := billing.NewEmitterWithProducers(sink, auditSink, nil, 0)
+			defer emitter.Close()
+			h := openai.NewHandler(nil, kv, limiter, balance.NewPrecheck(kv), routes, sse.NewProxy(sse.Options{Router: routes, RateLimit: limiter}), emitter)
+			req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(fmt.Sprintf(`{"model":"chat","max_tokens":24,"messages":[{"role":"user","content":"hi"}],"stream":%t}`, !tc.syncRequest)))
 			req.Header.Set("Authorization", "Bearer "+testGatewayKey)
 			out := httptest.NewRecorder()
 			h.ChatCompletions(out, req)
@@ -176,6 +204,11 @@ func TestUsageReconcileAndAuditFlow(t *testing.T) {
 			}
 			select {
 			case e := <-targetSink:
+				if tc.wantBilling == billing.BillingStatePendingReconcile && tc.wantReconcile == 1 {
+					if runner.lastActual != 25 || e.TotalTokens != 25 || e.UsageDetailComplete || len(sink) != 0 {
+						t.Fatalf("unexpected cache audit: actual=%d event=%+v", runner.lastActual, e)
+					}
+				}
 				if e.BillingState != tc.wantBilling || e.UsageStatus != tc.wantUsageStatus || e.UsageReason != tc.wantUsageReason || e.Committed != tc.wantCommitted || e.EstimatedTokens <= 0 || e.ChannelID != 1 || e.UpstreamProvider != "vendor-a" || e.AttemptCount != 1 {
 					t.Fatalf("unexpected event: %+v", e)
 				}
