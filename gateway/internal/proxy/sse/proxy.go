@@ -41,7 +41,7 @@ type UpstreamClientError struct {
 }
 
 func (e *UpstreamClientError) Error() string {
-	return fmt.Sprintf("upstream client error: status=%d body=%s", e.StatusCode, strings.TrimSpace(string(e.Body)))
+	return fmt.Sprintf("upstream client error: status=%d body_bytes=%d", e.StatusCode, len(e.Body))
 }
 
 func isClientRejectionStatus(code int) bool {
@@ -186,6 +186,7 @@ func (p *Proxy) streamOnce(
 			break
 		}
 		stats.UpstreamStatusCode = resp.StatusCode
+		stats.UpstreamRequestID = extractUpstreamRequestID(resp.Header)
 		// Controlled fallback: if our injected include_usage was rejected with HTTP 400
 		// before generation began, retry the same channel once with the original body.
 		if injectedUsage && resp.StatusCode == http.StatusBadRequest {
@@ -268,6 +269,9 @@ func (p *Proxy) streamOnce(
 	stats.Committed = true
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
+	if stats.UpstreamRequestID != "" {
+		w.Header().Set("X-Upstream-Request-Id", stats.UpstreamRequestID)
+	}
 	w.WriteHeader(http.StatusOK)
 
 	// Once committed, never switch providers or append a JSON error.

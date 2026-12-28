@@ -15,8 +15,9 @@ type AttemptRecord struct {
 	Attempt          int    `json:"attempt"`
 	ChannelID        int64  `json:"channelId"`
 	UpstreamProvider string `json:"upstreamProvider,omitempty"`
-	HTTPStatus       int    `json:"httpStatus,omitempty"`
-	Outcome          string `json:"outcome"`
+	HTTPStatus        int    `json:"httpStatus,omitempty"`
+	UpstreamRequestID string `json:"upstreamRequestId,omitempty"`
+	Outcome           string `json:"outcome"`
 	Committed        bool   `json:"committed"`
 	UsageKnown       bool   `json:"usageKnown"`
 	TotalTokens      int    `json:"totalTokens,omitempty"`
@@ -46,6 +47,7 @@ type Stats struct {
 	PromptCacheMissTokens  int
 	PromptCacheWriteTokens int
 	UpstreamStatusCode     int
+	UpstreamRequestID      string
 	Attempts               []AttemptRecord
 }
 

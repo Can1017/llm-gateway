@@ -297,17 +297,26 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if request.Stream {
 		stats, err := h.sseProxy.ProxyChatCompletions(ctx, w, r, proxyInput)
 		if err != nil {
+			partial, hasPartial := sse.PartialStatsFromError(err)
 			var clientErr *sse.UpstreamClientError
 			if errors.As(err, &clientErr) {
-				h.releaseReservation(ctx, false)
+				if hasPartial && (partial.HasUncertainAttempt || partial.UsageReason == sse.UsageReasonUpstreamTimeout || partial.UsageReason == sse.UsageReasonEmptyStream) {
+					errorCode := partial.UsageReason
+					if errorCode == "" {
+						errorCode = "upstream_uncertain"
+					}
+					h.logPendingAuditEvent(ctx, apiKeyContext, request.Model, request.Stream, partial, errorCode)
+				} else {
+					h.releaseReservation(ctx, false)
+				}
 				h.logger.Warn(ctx, observability.StageProxy, "upstream rejected streaming request with 4xx",
 					slog.String("model", request.Model),
 					slog.Int("status", clientErr.StatusCode),
+					slog.Bool("has_uncertain_attempt", hasPartial && partial.HasUncertainAttempt),
 				)
 				writeUpstreamClientError(w, clientErr)
 				return
 			}
-			partial, hasPartial := sse.PartialStatsFromError(err)
 			if errors.Is(err, sse.ErrClientDisconnected) {
 				h.logger.Info(ctx, observability.StageProxy, "client disconnected during stream")
 				if hasPartial {
@@ -353,17 +362,26 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	stats, err := h.sseProxy.ProxySyncChatCompletions(ctx, w, r, proxyInput)
 	if err != nil {
+		partial, hasPartial := sse.PartialStatsFromError(err)
 		var clientErr *sse.UpstreamClientError
 		if errors.As(err, &clientErr) {
-			h.releaseReservation(ctx, false)
+			if hasPartial && (partial.HasUncertainAttempt || partial.UsageReason == sse.UsageReasonUpstreamTimeout || partial.UsageReason == sse.UsageReasonEmptyStream) {
+				errorCode := partial.UsageReason
+				if errorCode == "" {
+					errorCode = "upstream_uncertain"
+				}
+				h.logPendingAuditEvent(ctx, apiKeyContext, request.Model, request.Stream, partial, errorCode)
+			} else {
+				h.releaseReservation(ctx, false)
+			}
 			h.logger.Warn(ctx, observability.StageProxy, "upstream rejected sync request with 4xx",
 				slog.String("model", request.Model),
 				slog.Int("status", clientErr.StatusCode),
+				slog.Bool("has_uncertain_attempt", hasPartial && partial.HasUncertainAttempt),
 			)
 			writeUpstreamClientError(w, clientErr)
 			return
 		}
-		partial, hasPartial := sse.PartialStatsFromError(err)
 		if errors.Is(err, sse.ErrClientDisconnected) {
 			h.logger.Info(ctx, observability.StageProxy, "client disconnected during sync request")
 			if hasPartial {

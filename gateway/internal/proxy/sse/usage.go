@@ -42,6 +42,7 @@ type attemptStats struct {
 	PromptCacheMissTokens  int
 	PromptCacheWriteTokens int
 	UpstreamStatusCode     int
+	UpstreamRequestID      string
 }
 
 func (s *attemptStats) applyUsage(usage tokenUsageStats) {

@@ -88,6 +88,7 @@ func (p *Proxy) failoverLoop(
 		}
 		if attemptStats != nil {
 			rec.HTTPStatus = attemptStats.UpstreamStatusCode
+			rec.UpstreamRequestID = attemptStats.UpstreamRequestID
 			rec.Committed = attemptStats.Committed
 			rec.UsageKnown = attemptStats.UsageKnown
 			rec.TotalTokens = attemptStats.TotalTokens
@@ -100,6 +101,7 @@ func (p *Proxy) failoverLoop(
 			stats.DurationMs = time.Since(startedAt).Milliseconds()
 			stats.applyAttemptStats(attemptStats)
 			stats.UpstreamStatusCode = attemptStats.UpstreamStatusCode
+			stats.UpstreamRequestID = attemptStats.UpstreamRequestID
 			if attemptStats.UsageKnown {
 				stats.UsageStatus = UsageStatusKnown
 				stats.UsageReason = UsageReasonProviderReported
@@ -157,9 +159,13 @@ func (p *Proxy) failoverLoop(
 		case errors.As(err, &clientErr):
 			rec.Outcome = "client_error"
 			stats.Attempts = append(stats.Attempts, rec)
+			// Preserve any prior uncertain attempt (e.g. channel A timed out, channel B returned 400).
+			if uncertainRecord != nil {
+				return nil, finalizeFailure(err, "client_error")
+			}
 			stats.UsageStatus = UsageStatusUnknown
 			stats.UsageReason = "client_error"
-			// Caller request error (e.g. 400 context limit): do not trip circuit breaker or fail over.
+			// Single caller request error (e.g. 400 context limit): do not trip circuit breaker or fail over.
 			return nil, finalizeFailure(err, "client_error")
 		case errors.Is(err, ErrClientDisconnected), ctx.Err() != nil, r.Context().Err() != nil:
 			rec.Outcome = UsageReasonClientDisconnected
@@ -331,7 +337,10 @@ func (p *Proxy) syncOnce(
 	respBody := wrapOnceClose(upstreamResp.Body)
 	defer respBody.Close()
 
-	stats := &attemptStats{UpstreamStatusCode: upstreamResp.StatusCode}
+	stats := &attemptStats{
+		UpstreamStatusCode: upstreamResp.StatusCode,
+		UpstreamRequestID:  extractUpstreamRequestID(upstreamResp.Header),
+	}
 	if upstreamResp.StatusCode == http.StatusOK {
 		stats.UpstreamAccepted = true
 	}
@@ -372,6 +381,9 @@ func (p *Proxy) syncOnce(
 	}
 	stats.Committed = true
 	w.Header().Set("Content-Type", contentType)
+	if stats.UpstreamRequestID != "" {
+		w.Header().Set("X-Upstream-Request-Id", stats.UpstreamRequestID)
+	}
 	w.WriteHeader(upstreamResp.StatusCode)
 	if _, err := w.Write(responseBody); err != nil {
 		return stats, fmt.Errorf("%w: write: %w", ErrClientDisconnected, err)

@@ -27,6 +27,7 @@ type Event struct {
 	BillingScope           string              `json:"billingScope"`
 	ChannelID              int64               `json:"channelId"`
 	UpstreamProvider       string              `json:"upstreamProvider,omitempty"`
+	UpstreamRequestID      string              `json:"upstreamRequestId,omitempty"`
 	ModelName              string              `json:"modelName"`
 	PromptTokens           int                 `json:"promptTokens"`
 	CompletionTokens       int                 `json:"completionTokens"`
@@ -82,6 +83,7 @@ func NewEvent(ctx context.Context, apiKey auth.ApiKeyContext, model string, stre
 	}
 	if stats != nil {
 		event.ChannelID = stats.ChannelID
+		event.UpstreamRequestID = stats.UpstreamRequestID
 		event.PromptTokens = stats.PromptTokens
 		event.CompletionTokens = stats.CompletionTokens
 		event.TotalTokens = stats.TotalTokens

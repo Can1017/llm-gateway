@@ -168,7 +168,24 @@ func newUpstreamClient() *http.Client {
 	}
 	return &http.Client{
 		Transport: transport,
+		// Never follow redirects automatically: 307/308 would issue a second POST outside attempt tracking.
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
+}
+
+const upstreamRequestIDMaxLen = 128
+
+func extractUpstreamRequestID(h http.Header) string {
+	for _, k := range []string{"X-Request-Id", "Request-Id", "X-Amzn-Requestid"} {
+		v := strings.TrimSpace(h.Get(k))
+		if v == "" || len(v) > upstreamRequestIDMaxLen || strings.ContainsAny(v, "\r\n") {
+			continue
+		}
+		return v
+	}
+	return ""
 }
 
 func connectContext(parent context.Context, timeoutMs int) (context.Context, context.CancelFunc) {
