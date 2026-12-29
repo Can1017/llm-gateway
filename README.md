@@ -1,293 +1,225 @@
-# ArkGateway
+# LLM Gateway
 
-企业内部 MaaS Gateway：在**不暴露上游原始 Key** 的前提下，为员工与内部应用提供 OpenAI 兼容 API，并完成鉴权、限流、配额、路由、熔断、故障转移、异步计费与审计。
+面向企业内部应用与 AI Agent 调用的多渠道大模型 API 网关。在**不暴露上游原始 API Key** 的前提下，提供 OpenAI 兼容的流式/非流式统一入口，完成鉴权、分布式限流、余额预检、双轨路由、熔断故障切换、异步计费与审计。
 
-详细架构与实现说明见 [ark-gateway/PROJECT_FINAL_PLAN.md](ark-gateway/PROJECT_FINAL_PLAN.md)。
+架构设计与可靠性细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，接口规范见 [docs/API_SCOPE.md](docs/API_SCOPE.md)。
 
 ## 架构概览
 
+系统采用**数据面、控制面、计费面三平面分离**架构，Go 负责低延迟高并发长连接转发，Java 负责管理后台配置与异步账务落库，中间件通过 Redis 与 Kafka 解耦：
+
 ```text
-Employee / Internal App
+Client / AI Agent
         │  Authorization: Bearer <gateway-api-key>
         ▼
 ┌─────────────────────────────────────────────────────────┐
-│  Go Gateway (:8080)          数据面 · SSE 热路径          │
-│  Auth → RateLimit → Balance → Router → CB → SSE Proxy   │
+│  Nginx (least_conn, proxy_buffering off)                │
 └───────────────────────────┬─────────────────────────────┘
-                            │ Kafka BillingEvent（异步）
                             ▼
 ┌─────────────────────────────────────────────────────────┐
+│  Go Gateway (:8080)          数据面 · SSE 热路径          │
+│  Auth → RateLimit → Balance → Router → CB → SSE Proxy   │
+│  有界异步投递器（4 workers / 1024 queue） · 本地审计直写   │
+└─────────────┬─────────────────────────────┬─────────────┘
+              │ Kafka (结算事件)             │ 本地待核对审计 / 停机回放日志
+              ▼
+┌─────────────────────────────────────────────────────────┐
 │  Java Billing Engine (:8082)  计费面                      │
-│  内存聚合 → Redis Lua 扣费 → billing_ledger / request_log │
+│  双缓冲聚合 → MySQL 三态锁账 → Redis Lua 扣费 → 提交位移   │
 └───────────────────────────┬─────────────────────────────┘
-                            │ 配置 / 余额 / 定价
+                            │ 配置 / 余额 / 定价（Redis Pub/Sub 热更新）
 ┌───────────────────────────┴─────────────────────────────┐
 │  Java Control Admin (:8081)   控制面                      │
-│  租户 · Key · 渠道 · 策略 · 定价 · 可观测性查询 API        │
+│  租户 · Key · 渠道 · 策略 · 四档定价 · 可观测性查询 API     │
 └───────────────────────────┬─────────────────────────────┘
                             │
                             ▼
                    Vue Admin Console (:5173)
 ```
 
-**服务边界（禁止混用）：**
+| 服务 | 技术栈 | 默认端口 | 职责 |
+|------|--------|----------|------|
+| **gateway** | Go 1.24+ | `:8080` | 鉴权、RPM/TPM 限流、余额预检、双轨路由、熔断、SSE/同步代理、Kafka 投递 |
+| **admin** | Java 21 + Spring Boot 3 | `:8081` | 租户/Key/渠道/模型/策略 CRUD、余额充值、Redis Pub/Sub 热更新、可观测性 API |
+| **billing** | Java 21 + Spring Boot 3 | `:8082` | Kafka 消费、内存聚合、MySQL 状态机落账、Redis Lua 扣费、`request_log` 批量写入 |
+| **admin-console** | Vue 3 + Vite | `:5173` | 控制面配置与计费/用量调试前端 |
 
-| 服务 | 语言 | 默认端口 | 职责 |
-|------|------|----------|------|
-| **gateway** | Go 1.24+ | `:8080` | 鉴权、限流、余额预检、SSE 代理、Kafka 事件投递 |
-| **admin** | Java 21 + Spring Boot 3 | `:8081` | 租户/Key/渠道/策略 CRUD、余额充值、可观测性 REST API |
-| **billing** | Java 21 + Spring Boot 3 | `:8082` | Kafka 消费、内存聚合、Redis 扣费、`billing_ledger` / `request_log` 批量落库 |
-| **admin-console** | Vue 3 + Vite | `:5173` | 管理前端（开发调试控制台） |
+## 核心特性
 
-OpenAI 兼容接口范围见 [docs/API_SCOPE.md](docs/API_SCOPE.md)。
+### 1. 流式代理、容错与高并发连接池
+- **首完整事件提交与故障切换**：流式请求（SSE）在读到首个可转发的完整数据事件时才提交 `HTTP 200` 响应头，避免慢响应头或心跳掩盖上游卡死；提交前失败自动切备并保留嵌套 `tools` Schema 键序与数字精度，提交后禁止切备重发。
+- **精细化故障归因**：禁用上游重定向、透传上游请求 ID 与不可重试的 4xx 错误而不误触发熔断；提交后上游断流计入熔断，客户端断开与下游写/刷新失败零误杀。
+- **连接池复用与超时分离**：全局共享 `http.Transport`（显式配置空闲连接上限与回收超时），将建连超时限制在 `DialContext` 拨号阶段，避免误杀慢同步请求；SSE 收到 `data: [DONE]` 后执行 `15 ms / 4 KiB` 有界尾部排空以兼顾连接复用与防挂死；同步响应超过 `8 MiB` 立即拒收并返回 `502`。
+
+### 2. 双轨路由与配置热更新
+- **具名模型路由**：按渠道权重匹配健康上游节点。
+- **能力模型路由**：基于 FNV-1a 一致性哈希环与权重缩放虚拟节点，支持按 Agent/Session 维度实现会话亲和路由，减少多轮对话在多渠道间的漂移；故障切换时沿环顺时针查找下一个健康节点。
+- **配置热更新**：Admin 修改渠道、模型映射、限流或定价后经 Redis Pub/Sub 广播，Go 网关无重启刷新本地缓存。
+
+### 3. 分布式两阶段限流与 Agent 工具预扣
+- **Redis Lua 滑动窗口**：多实例共享 60 秒 RPM/TPM 滑动窗口，进门预扣、流后按真实 `usage` 修正；402 余额不足或无可用路由时主动回滚预扣；支持 `NOSCRIPT` 自动重载。
+- **严格用量校验**：区分显式零用量、缺失用量与非法/矛盾用量（含负值、残缺字段及异常缓存分桶），防止缺失或矛盾回执被静默清零；可选流式主动注入 `include_usage` 并在上游返回 `400` 时同渠道回退。
+- **Agent 顶层 `tools` 估算**：内置轻量单遍 JSON 扫描器，将顶层 `tools` 定义纳入 TPM 预扣（格式与键序不变，安全处理未配对 UTF-16 代理字符），避免短正文携带大工具集时触发并发超放。
+
+### 4. 异步计费与跨存储一致性
+- **有界背压与审计隔离**：Go 侧使用 `4 worker / 1024` 有界队列投递结算事件；待核对异常单绕开 Kafka 队列直写本地审计日志；停机收到 `SIGTERM` 时排空超时后取消重试并将已入队未送达事件写入完整回放日志。
+- **批次位移统一封存**：Java 消费端在锁内将当前批事件与各分区最大 `offset+1` 封装为不可变快照，整批确认完成后才提交 Kafka 位移，杜绝超前提交漏账。
+- **MySQL 优先三态扣款**：先落 MySQL `billing_event`（锁定扣款对象与金额快照，复合唯一索引 `(tenant_id, request_id)` 防跨租户撞单）→ 推进至 `DEDUCTING` → 携带精确凭据调用 Redis Lua 扣减余额（7 天幂等记录）→ 回写 `CONSUMED`；极端崩溃且凭据缺失/冲突时转入 `RECONCILE_REQUIRED` 人工核对。
+- **四档 Prompt Cache 计费**：支持缓存命中、缓存写入、未命中输入与输出四档单价计算，并在 Go 与 Java 双端复核明细合法性。
 
 ## 仓库结构
 
 ```text
-ArkGateway/
-├── gateway/              # Go 数据面
-│   ├── cmd/gateway/      # 生产入口
-│   ├── cmd/perftest/     # 压测工具
-│   └── internal/         # auth, ratelimit, router, proxy/sse, billing...
-├── admin/                # Java 控制面
-├── billing/              # Java 计费面
-├── admin-console/        # Vue 管理前端
-├── docker/               # MySQL init.sql + Flyway 风格迁移（V002–V010）
-├── docs/                 # API 范围等文档
-├── docker-compose.yml    # 全栈：MySQL + Redis + Kafka + Gateway×3 + Nginx + Admin + Billing
-└── ark-gateway/          # 方案文档、Agent Skill、历史样例
+llm-gateway/
+├── gateway/                  # Go 数据面
+│   ├── cmd/gateway/          # 服务入口
+│   ├── cmd/perftest/         # 性能测试工具
+│   ├── cmd/pprof-capture/    # pprof 采样工具
+│   ├── cmd/sse-loadtest/     # SSE 并发压测工具
+│   └── internal/             # auth, balance, billing, circuitbreaker, config,
+│                             # loadtest, openai, proxy/sse, ratelimit, router...
+├── admin/                    # Java 控制面（Spring Boot 3）
+├── billing/                  # Java 计费面（Spring Boot 3）
+├── admin-console/            # Vue 3 + Vite 管理前端
+├── docker/mysql/
+│   ├── init.sql              # 初始化建表与种子数据
+│   └── migrations/           # 增量迁移脚本（V002–V011）
+├── docs/
+│   ├── ARCHITECTURE.md       # 架构与可靠性设计说明
+│   ├── API_SCOPE.md          # 接口范围与错误规范
+│   └── openapi.yaml          # Admin OpenAPI 定义
+└── docker-compose.yml        # 全栈编排：MySQL, Redis, Kafka, Nginx, Gateway×3, Admin, Billing
 ```
 
-## 快速启动（Docker 全栈部署）
+## 快速启动
 
-一条命令启动全部 7 个服务：3 × Go Gateway → Nginx 负载均衡 → Java Admin + Billing → MySQL / Redis / Kafka。
+### 方式一：Docker Compose 全栈部署
 
-```powershell
+```bash
 docker compose build
 docker compose up -d
 ```
 
-启动后端口：
+启动后默认端口：
 
-| 入口 | 端口 | 说明 |
+| 入口 | 地址 | 说明 |
 |------|------|------|
-| **Nginx → Gateway** | `:8080` | OpenAI 兼容 API（`/v1/chat/completions`） |
-| Admin 控制面 | `:8081` | REST API + Actuator `/actuator/health` |
-| Billing 计费面 | `:8082` | 无对外 REST，仅健康检查 |
-| Admin Console | `:5173` | Vue 管理前端（需单独 `npm run dev`） |
+| **Nginx → Gateway** | `http://localhost:8080` | OpenAI 兼容 API（`/v1/chat/completions`） |
+| Admin 控制面 | `http://localhost:8081` | REST API 与 `/actuator/health` |
+| Billing 计费面 | `http://localhost:8082` | 仅健康检查 `/actuator/health` |
+| Admin Console | `http://localhost:5173` | 需在 `admin-console/` 单独运行 `npm run dev` |
 
-验证：
-
-```powershell
-# Gateway 健康检查（通过 Nginx）
-curl.exe http://localhost:8080/health
-
-# Admin 健康检查
-curl.exe http://localhost:8081/actuator/health
-
-# Billing 健康检查
-curl.exe http://localhost:8082/actuator/health
-```
-
-**水平扩展**：当前 compose 固定 3 个 Gateway 服务（`gateway-1/2/3`）。增加实例需：
-1. 在 `docker-compose.yml` 复制 `gateway-N` 服务块
-2. 在 `gateway/deploy/nginx-container.conf` 的 upstream 追加 `server gateway-N:9081 ...`
-
-> 不要用 `--scale gateway-1=...`：服务名是固定的 `gateway-1/2/3`，不是单一可 scale 的服务。
-
-### 容器内网 SSE 压测（推荐，避免 Windows `connect refused`）
-
-在 Windows 上从宿主机打 `http://127.0.0.1:8080`，500 并发常因 **Docker Desktop 端口转发** 出现 `actively refused`（status 0），不代表 Gateway 真实容量。
-
-**做法：** 让压测程序加入 `ark-infra` 网络，直接访问 `http://nginx`（或单实例 `http://gateway-1:9081`）。
-
-```powershell
-# 1. 全栈已启动
-docker compose up -d
-
-# 2. 设置 API Key（Admin 中创建的 Gateway Key）
-$env:GATEWAY_API_KEY = "sk-你的Key"
-
-# 3. 容器内压测（结果写入 gateway/loadtest-results/）
-.\gateway\deploy\run-loadtest-docker.ps1 -Concurrency 500
-
-# 只测单个 Gateway 实例（绕过 Nginx）
-.\gateway\deploy\run-loadtest-docker.ps1 -Target gateway-1 -Concurrency 200
-```
-
-**WSL / Linux：**
+健康检查：
 
 ```bash
-export GATEWAY_API_KEY=sk-你的Key
-chmod +x gateway/deploy/run-loadtest-docker.sh
-./gateway/deploy/run-loadtest-docker.sh --concurrency 500
+curl http://localhost:8080/health
+curl http://localhost:8081/actuator/health
+curl http://localhost:8082/actuator/health
 ```
 
-**手动 compose：**
+> 水平扩展：当前 compose 编排为固定实例 `gateway-1` / `gateway-2` / `gateway-3`。如需新增实例，请在 `docker-compose.yml` 追加 `gateway-N` 并在 `gateway/deploy/nginx-container.conf` 的 upstream 中登记（不要使用 `--scale gateway-1=...`）。
 
-```powershell
-docker compose --profile loadtest run --rm sse-loadtest `
-  -gateway http://nginx `
-  -api-key $env:GATEWAY_API_KEY `
-  -concurrency 500 `
-  -body-file /etc/arkgateway/example_request.json
-```
+### 方式二：本地进程直跑（适合开发调试）
 
-| 压测目标 URL | 验证范围 |
-|--------------|----------|
-| `http://nginx` | Nginx + 3 Gateway + 上游全链路 |
-| `http://gateway-1:9081` | 单实例 Gateway 上限 |
-| `http://127.0.0.1:8080`（宿主机） | 含 Windows 端口映射，**不适合极限并发** |
+前置依赖：Go 1.24+、JDK 21、Maven 3.9+、Node.js 18+、Docker。
 
----
-
-## 当前实现状态（Alpha）
-
-已完成 **Go Gateway + Java Admin + Java Billing + Vue Admin Console** 核心闭环：
-
-- **数据面**：`POST /v1/chat/completions`（流式/非流式）、首包 Failover、各渠道独立熔断、一致性哈希能力模型路由、Prompt Cache 感知 usage 解析
-- **控制面**：租户/部门/用户、Gateway Key、渠道与上游 Key、模型映射/定价、限流与模型访问策略组、能力模型、Lookup 下拉 API
-- **计费面**：Kafka 消费 → ConcurrentHashMap 双缓冲聚合 → Redis Lua 批量扣费 → `billing_ledger`；同周期 `request_log` 批量写入
-- **高可用与扩展**：Nginx `least_conn` + 多实例水平扩展，压测验证 300 路并发 SSE 下 100% 成功率、堆内存 ~48MB、goroutine 无泄漏
-- **可观测性**：用量统计、缓存命中率、请求日志、计费大盘 REST API + Admin Console 可视化
-
-计费单位：`cost_units / 100_000 = 1 CNY`。  待办见 [PROJECT_FINAL_PLAN](ark-gateway/PROJECT_FINAL_PLAN.md) §10。
-
----
-
-## 本地开发启动（进程直跑，适合频繁迭代）
-
-如果你需要频繁修改代码并快速验证，可以用进程直跑代替 Docker 构建。前置要求：Go 1.24+、JDK 21、Maven 3.9+、Node.js 18+。
-
-### 1. 启动基础设施
-
-基础设施仍然用 Docker Compose（仅 MySQL / Redis / Kafka）：
-
-```powershell
-cd G:\ArkGateway
+```bash
+# 1. 启动基础设施
 docker compose up -d mysql redis kafka kafka-init
-docker compose ps   # 等待 mysql / redis / kafka 健康
-```
+docker compose ps
 
-| 组件 | 容器名 | 地址 | 默认账号 |
-|------|--------|------|----------|
-| MySQL 8 | `my-mysql` | `localhost:3306` | 库 `ark_gateway`，用户 `ark` / `ark123` |
-| Redis 7 | `my-redis` | `localhost:6379` | 无密码 |
-| Kafka 3.9 | `my-kafka` | `localhost:9092` | 主题 `ark.billing.events` |
+# 2. 启动 Go Gateway（新终端）
+cd gateway && go run ./cmd/gateway
 
-若曾用 `docker run` 单独启动同名容器，需先 `docker stop` / `docker rm` 后再 `docker compose up -d`（注意 MySQL 数据卷）。
-
-### 2. 启动 Go Gateway
-
-```powershell
-cd gateway
-go run ./cmd/gateway
-curl.exe http://localhost:8080/health
-```
-
-### 3. 启动 Java Admin
-
-```powershell
-cd G:\ArkGateway
+# 3. 启动 Java Admin（仓库根目录，新终端）
 mvn -pl admin spring-boot:run
-curl.exe http://localhost:8081/actuator/health
-```
 
-### 4. 启动 Java Billing
-
-```powershell
-cd G:\ArkGateway
+# 4. 启动 Java Billing（仓库根目录，新终端）
 mvn -pl billing spring-boot:run
-curl.exe http://localhost:8082/actuator/health
+
+# 5. 启动管理前端（可选，新终端）
+cd admin-console && npm install && npm run dev
 ```
 
-Billing 需与 Gateway 共用 Kafka / Redis / MySQL，否则计费事件无法落库。
+默认基础设施连接信息（见 `docker-compose.yml`）：
 
-### 5. 启动 Admin Console（可选）
+| 组件 | 地址 | 默认库/账号/主题 |
+|------|------|------------------|
+| MySQL 8 | `localhost:3306` | 库 `ark_gateway`，用户 `ark` / `ark123` |
+| Redis 7 | `localhost:6379` | 无密码 |
+| Kafka (KRaft) | `localhost:9092` | 主题 `ark.billing.events` |
 
-```powershell
-cd admin-console
-npm install
-npm run dev
-```
+停止基础设施：
 
-浏览器访问 http://localhost:5173 。Vite 将 `/api` 代理到 Admin `:8081`。
-
-默认登录账号见 [admin-console/README.md](admin-console/README.md)（`admin` / `password123`）。
-
-### 6. 停止基础设施
-
-```powershell
+```bash
 docker compose down      # 保留数据卷
-docker compose down -v     # 清空数据卷
+docker compose down -v   # 清空数据卷
 ```
 
 ## 调用示例
 
-创建 Gateway Key 后（Admin Console 或 Admin REST API），对 Gateway 发起对话：
+在 Admin Console 或通过 Admin API 创建租户与 Gateway API Key 后发起流式对话：
 
-```powershell
-curl.exe http://localhost:8080/v1/chat/completions `
-  -H "Authorization: Bearer sk-your-gateway-key" `
-  -H "Content-Type: application/json" `
-  -d "{\"model\":\"text-budget\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"stream\":true}"
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer sk-your-gateway-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "text-budget",
+    "stream": true,
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'
 ```
 
-流式结束后 Gateway 异步投递 BillingEvent；Billing Engine 刷新后可在 Admin Console「计费大盘」查看费用与用量。
+支持通过请求头 `X-Request-Id` 传入租户内幂等请求号，响应头返回 `X-Trace-Id` 用于链路排查。计费单位：`cost_units / 100_000 = 1 CNY`。
 
-## 构建验证
+## 容器内网压测
 
-```powershell
-# Go
+在 Docker 环境下建议让压测容器直接加入内网访问 `http://nginx` 或 `http://gateway-1:9081`，以减少宿主机端口转发引入的干扰：
+
+```bash
+export GATEWAY_API_KEY="sk-your-gateway-key"
+chmod +x gateway/deploy/run-loadtest-docker.sh
+./gateway/deploy/run-loadtest-docker.sh --concurrency 300
+```
+
+也可以手动运行：
+
+```bash
+docker compose --profile loadtest run --rm sse-loadtest \
+  -gateway http://nginx \
+  -api-key "$GATEWAY_API_KEY" \
+  -concurrency 300 \
+  -body-file /etc/arkgateway/example_request.json
+```
+
+## 构建与测试
+
+```bash
+# Go 数据面
 cd gateway
+go vet ./...
 go test ./...
 go build ./...
 
-# Java（全模块）
-cd ..
-mvn -q -DskipTests package
+# Java 控制面与计费面（仓库根目录）
+mvn test
+mvn -DskipTests package
 
 # Admin Console
 cd admin-console
 npm run build
 ```
 
-## 文档索引
+## 文档导航
 
-| 文档 | 说明 |
-|------|------|
-| [PROJECT_FINAL_PLAN.md](ark-gateway/PROJECT_FINAL_PLAN.md) | 架构设计、实现状态、Phase 3 可观测性 |
-| [docs/API_SCOPE.md](docs/API_SCOPE.md) | OpenAI 兼容接口范围 |
-| [SKILL.md](ark-gateway/SKILL.md) | 编码规范与热路径约束 |
-| [reference.md](ark-gateway/reference.md) | 速查表 |
-| [admin-console/README.md](admin-console/README.md) | 前端模块与路由 |
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 架构设计、状态机、一致性保障与已知工程限制
+- [docs/API_SCOPE.md](docs/API_SCOPE.md) — 对外/对内接口规范、请求头约定与错误码
+- [docs/openapi.yaml](docs/openapi.yaml) — Admin REST OpenAPI 规范
+- [admin-console/README.md](admin-console/README.md) — 管理控制台使用说明
 
-## 许可证
+## 致谢与来源说明
 
-内部企业项目；对外分发策略以组织规定为准。
+本项目的初始架构与基础骨架参考并基于上游开源仓库 [Always-Swiftie/ArkGateway](https://github.com/Always-Swiftie/ArkGateway)（固定基线提交 `b49eed4`），在此基础上重点完成了 SSE 首事件提交与故障归因解耦、连接池复用与超时分离、Redis Lua 三态用量与 Agent 工具 TPM 预扣、异步计费三态状态机与分区位移封存、有界背压队列及停机回放等可靠性增强与测试验证。
 
-## 压测命令
-$env:GATEWAY_API_KEY="sk-xxx"
-go run ./cmd/pprof-capture `
-  -pprof http://127.0.0.1:6060 `
-  -gateway http://127.0.0.1:8080 `
-  -concurrency 100 `
-  -cpu-seconds 30 `
-  -body-file ./cmd/sse-loadtest/example_request.json `
-  -out ./profiles
-
-## 推荐工作流（改代码 / Lua 后）
-
-```
-# 1. 构建并启动相关服务
-docker compose up -d --build gateway-1 gateway-2 gateway-3 billing admin
-
-# 2. 看是否起来
-docker compose ps
-
-# 3. 看日志（可选）
-docker compose logs -f gateway-1 billing
-只改了 Gateway
-docker compose up -d --build gateway-1 gateway-2 gateway-3
-```
-
+> **授权说明**：截至当前核查，上游仓库未提供 `LICENSE` 文件，因此本仓库**未额外添加开源许可证**。如需用于商业用途或二次分发，请自行核实上游授权情况。
