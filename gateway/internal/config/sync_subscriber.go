@@ -34,11 +34,13 @@ func (s *Subscriber) Run(ctx context.Context) error {
 		return nil
 	}
 
+	reconnecting := false
 	for {
-		if err := s.runOnce(ctx); err != nil {
+		if err := s.runOnce(ctx, reconnecting); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			reconnecting = true
 			s.logger.Printf("config sync subscriber disconnected: %v", err)
 			select {
 			case <-ctx.Done():
@@ -51,11 +53,18 @@ func (s *Subscriber) Run(ctx context.Context) error {
 	}
 }
 
-func (s *Subscriber) runOnce(ctx context.Context) error {
+func (s *Subscriber) runOnce(ctx context.Context, reconnecting bool) error {
 	pubsub := s.redis.Subscribe(ctx, RedisGatewayConfigSyncTopic)
 	defer func() {
 		_ = pubsub.Close()
 	}()
+
+	if _, err := pubsub.Receive(ctx); err != nil {
+		return err
+	}
+	if reconnecting {
+		s.handler.OnReconnect()
+	}
 
 	s.logger.Printf("config sync subscriber listening on %s", RedisGatewayConfigSyncTopic)
 

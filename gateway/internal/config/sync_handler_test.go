@@ -8,6 +8,7 @@ import (
 type recordingRouterCache struct {
 	modelNames         []string
 	allMappingsCleared bool
+	cleared            bool
 	channels           []int64
 }
 
@@ -21,6 +22,10 @@ func (c *recordingRouterCache) InvalidateAllModelMappings() {
 
 func (c *recordingRouterCache) InvalidateChannel(channelID int64) {
 	c.channels = append(c.channels, channelID)
+}
+
+func (c *recordingRouterCache) Clear() {
+	c.cleared = true
 }
 
 func TestSyncHandlerInvalidatesChannel(t *testing.T) {
@@ -68,6 +73,17 @@ func TestSyncHandlerClearsModelMappings(t *testing.T) {
 
 	if !cache.allMappingsCleared {
 		t.Fatal("expected all model mappings to be cleared")
+	}
+}
+
+func TestSyncHandlerOnReconnectClearsCache(t *testing.T) {
+	cache := &recordingRouterCache{}
+	handler := NewSyncHandler(cache, log.Default())
+
+	handler.OnReconnect()
+
+	if !cache.cleared {
+		t.Fatal("expected cache to be cleared on reconnect")
 	}
 }
 

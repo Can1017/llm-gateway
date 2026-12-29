@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/config"
@@ -20,6 +21,7 @@ import (
 var (
 	ErrStreamingUnsupported     = errors.New("streaming is not supported by the HTTP server")
 	ErrFirstChunkTimeout        = errors.New("upstream first chunk timeout")
+	ErrStreamIdleTimeout        = errors.New("upstream stream idle timeout")
 	ErrUpstreamTimeout          = errors.New("upstream timeout")
 	ErrUpstreamEmptyStream      = errors.New("upstream closed stream before first event")
 	ErrClientDisconnected       = errors.New("client disconnected")
@@ -30,7 +32,10 @@ var (
 	ErrStreamStarted = errors.New("upstream stream already started")
 )
 
-const maxUpstreamClientErrorBytes = 64 << 10
+const (
+	maxUpstreamClientErrorBytes = 64 << 10
+	defaultStreamIdleTimeout    = 60 * time.Second
+)
 
 // UpstreamClientError represents a non-retryable 4xx rejection caused by the caller's request
 // (e.g. HTTP 400 context length exceeded). It must not trip the channel circuit breaker or trigger failover.
@@ -60,12 +65,17 @@ type Proxy struct {
 	rateLimit         *ratelimit.Limiter
 	logger            requestLogger
 	injectStreamUsage bool
+	streamIdleTimeout time.Duration
 }
 
 func NewProxy(opts Options) *Proxy {
 	lg := opts.Logger
 	if lg == nil {
 		lg = observability.NopLogger()
+	}
+	idleTimeout := opts.StreamIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultStreamIdleTimeout
 	}
 	return &Proxy{
 		client:            newUpstreamClient(),
@@ -74,6 +84,7 @@ func NewProxy(opts Options) *Proxy {
 		rateLimit:         opts.RateLimit,
 		logger:            lg,
 		injectStreamUsage: opts.InjectStreamUsage,
+		streamIdleTimeout: idleTimeout,
 	}
 }
 
@@ -280,9 +291,13 @@ func (p *Proxy) streamOnce(
 		if current.data != "[DONE]" && containsUsageField(current.data) {
 			captureUsageFromLine("data: "+current.data, stats)
 			if injectedUsage && isSyntheticUsageOnlyEvent(current.data) {
-				current, err = readEvent(scanner)
+				var idleTimedOut bool
+				current, idleTimedOut, err = readCommittedEvent(scanner, resp.Body, p.streamIdleTimeout, cancel)
 				if r.Context().Err() != nil {
 					return stats, ErrClientDisconnected
+				}
+				if idleTimedOut {
+					return stats, fmt.Errorf("%w: %w", ErrStreamStarted, ErrStreamIdleTimeout)
 				}
 				if parentCtx.Err() != nil {
 					return stats, fmt.Errorf("%w: %w", ErrStreamStarted, parentCtx.Err())
@@ -312,9 +327,13 @@ func (p *Proxy) streamOnce(
 		if err := parentCtx.Err(); err != nil {
 			return stats, fmt.Errorf("%w: %w", ErrStreamStarted, err)
 		}
-		current, err = readEvent(scanner)
+		var idleTimedOut bool
+		current, idleTimedOut, err = readCommittedEvent(scanner, resp.Body, p.streamIdleTimeout, cancel)
 		if r.Context().Err() != nil {
 			return stats, ErrClientDisconnected
+		}
+		if idleTimedOut {
+			return stats, fmt.Errorf("%w: %w", ErrStreamStarted, ErrStreamIdleTimeout)
 		}
 		if parentCtx.Err() != nil {
 			return stats, fmt.Errorf("%w: %w", ErrStreamStarted, parentCtx.Err())
@@ -331,6 +350,30 @@ const (
 	sseTailDrainBytes   = 512
 	sseTailDrainTimeout = 15 * time.Millisecond
 )
+
+func readCommittedEvent(
+	scanner *bufio.Scanner,
+	body io.ReadCloser,
+	idleTimeout time.Duration,
+	cancel context.CancelFunc,
+) (event, bool, error) {
+	if idleTimeout <= 0 {
+		ev, err := readEvent(scanner)
+		return ev, false, err
+	}
+	var expired atomic.Bool
+	timer := time.AfterFunc(idleTimeout, func() {
+		expired.Store(true)
+		cancel()
+		if body != nil {
+			_ = body.Close()
+		}
+	})
+	ev, err := readEvent(scanner)
+	stopped := timer.Stop()
+	timedOut := expired.Load() || (!stopped && err != nil)
+	return ev, timedOut, err
+}
 
 func drainStreamTail(body io.ReadCloser, maxBytes int64, timeout time.Duration) {
 	if body == nil {

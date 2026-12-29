@@ -11,6 +11,7 @@ type RouterCache interface {
 	InvalidateModelMappings(gatewayModelName string)
 	InvalidateAllModelMappings()
 	InvalidateChannel(channelID int64)
+	Clear()
 }
 
 type SyncHandler struct {
@@ -27,6 +28,16 @@ func NewSyncHandler(cache RouterCache, lg *log.Logger) *SyncHandler {
 		lg = log.Default()
 	}
 	return &SyncHandler{cache: cache, logger: lg}
+}
+
+// OnReconnect clears all local routing snapshots after Pub/Sub recovery
+// so events missed while disconnected cannot leave stale configs cached.
+func (h *SyncHandler) OnReconnect() {
+	if h == nil || h.cache == nil {
+		return
+	}
+	h.cache.Clear()
+	h.logger.Printf("config sync: local cache cleared after reconnect")
 }
 
 func (h *SyncHandler) Handle(event ChangeEvent) {

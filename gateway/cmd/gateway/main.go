@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -56,12 +57,19 @@ func main() {
 		}
 	}()
 	injectStreamUsage := strings.EqualFold(os.Getenv("GATEWAY_INJECT_STREAM_USAGE"), "true")
+	var streamIdleTimeout time.Duration
+	if raw := strings.TrimSpace(os.Getenv("GATEWAY_STREAM_IDLE_TIMEOUT_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			streamIdleTimeout = time.Duration(ms) * time.Millisecond
+		}
+	}
 	sseProxy := sse.NewProxy(sse.Options{
 		Router:            channelRouter,
 		Circuits:          circuitRegistry,
 		Logger:            gatewayLogger,
 		RateLimit:         rateLimiter,
 		InjectStreamUsage: injectStreamUsage,
+		StreamIdleTimeout: streamIdleTimeout,
 	})
 
 	billingCfg := billing.LoadConfigFromEnv()

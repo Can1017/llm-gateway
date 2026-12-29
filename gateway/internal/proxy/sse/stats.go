@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"time"
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/observability"
@@ -62,7 +63,8 @@ type Options struct {
 	Circuits          circuitObserver
 	Logger            *observability.Logger
 	RateLimit         *ratelimit.Limiter
-	InjectStreamUsage bool // When true, request upstream stream usage and strip synthetic usage-only frames.
+	InjectStreamUsage bool          // When true, request upstream stream usage and strip synthetic usage-only frames.
+	StreamIdleTimeout time.Duration // Per-event idle timeout after first SSE event; <=0 uses default (60s).
 }
 
 type circuitObserver interface {
