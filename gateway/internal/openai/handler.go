@@ -171,6 +171,37 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		HashKey:          router.ExtractHashKey(r, bodyBytes, apiKeyContext.TenantId),
 	}
 
+	// 余额预检（先做只读余额快检，避免欠费请求触发限流预扣与回滚）
+	if h.balancePrecheck != nil {
+		_, err = h.balancePrecheck.Check(ctx, apiKeyContext)
+		if err != nil {
+			if errors.Is(err, balance.ErrInsufficientBalance) {
+				h.logger.Warn(ctx, observability.StageBalance, "insufficient balance",
+					slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
+					slog.Int64("tenant_id", apiKeyContext.TenantId),
+				)
+				writeOpenAIError(w, http.StatusPaymentRequired, "insufficient_balance", "Insufficient balance for this API key")
+				return
+			}
+			if errors.Is(err, balance.ErrInvalidBillingScope) || errors.Is(err, balance.ErrMissingBillingUser) {
+				h.logger.Error(ctx, observability.StageBalance, "invalid billing context",
+					slog.String("error", err.Error()),
+				)
+				writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Billing context is temporarily unavailable")
+				return
+			}
+			h.logger.Error(ctx, observability.StageBalance, "balance precheck failed",
+				slog.String("error", err.Error()),
+			)
+			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Balance service is temporarily unavailable")
+			return
+		}
+		h.logger.Info(ctx, observability.StageBalance, "balance precheck passed",
+			slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
+			slog.String("billing_scope", apiKeyContext.BillingScope),
+		)
+	}
+
 	// 限流
 	if h.rateLimit != nil {
 		estimate := ratelimit.EstimateRequestTokensBreakdown(ratelimit.TokenEstimateInput{
@@ -210,38 +241,6 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 			slog.Int("estimated_prompt_tokens", estimate.PromptTokens),
 			slog.Int("estimated_tool_tokens", estimate.ToolTokens),
 			slog.Int("estimated_output_tokens", estimate.OutputTokens),
-		)
-	}
-
-	// 余额预检
-	if h.balancePrecheck != nil {
-		_, err = h.balancePrecheck.Check(ctx, apiKeyContext)
-		if err != nil {
-			h.releaseReservation(ctx, true)
-			if errors.Is(err, balance.ErrInsufficientBalance) {
-				h.logger.Warn(ctx, observability.StageBalance, "insufficient balance",
-					slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
-					slog.Int64("tenant_id", apiKeyContext.TenantId),
-				)
-				writeOpenAIError(w, http.StatusPaymentRequired, "insufficient_balance", "Insufficient balance for this API key")
-				return
-			}
-			if errors.Is(err, balance.ErrInvalidBillingScope) || errors.Is(err, balance.ErrMissingBillingUser) {
-				h.logger.Error(ctx, observability.StageBalance, "invalid billing context",
-					slog.String("error", err.Error()),
-				)
-				writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Billing context is temporarily unavailable")
-				return
-			}
-			h.logger.Error(ctx, observability.StageBalance, "balance precheck failed",
-				slog.String("error", err.Error()),
-			)
-			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "Balance service is temporarily unavailable")
-			return
-		}
-		h.logger.Info(ctx, observability.StageBalance, "balance precheck passed",
-			slog.Int64("api_key_id", apiKeyContext.ApiKeyId),
-			slog.String("billing_scope", apiKeyContext.BillingScope),
 		)
 	}
 

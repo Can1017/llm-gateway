@@ -65,7 +65,7 @@ func TestUsageReconcileAndAuditFlow(t *testing.T) {
 	}
 	policyKey := `{"api_key_id":1,"tenant_id":1,"billing_scope":"TENANT","status":1,"model_access_tier":"NAMED_AND_CAPABILITY","rate_limit_policy":{"status":1,"rpm_limit":10,"tpm_limit":1000}}`
 
-	t.Run("release_on_balance_insufficient", func(t *testing.T) {
+	t.Run("skip_rate_limit_on_balance_insufficient", func(t *testing.T) {
 		kv := newMemoryKV(map[string]string{
 			key.RedisKey:                         policyKey,
 			"balance:tenant:1":                   "0",
@@ -81,8 +81,8 @@ func TestUsageReconcileAndAuditFlow(t *testing.T) {
 		if out.Code != http.StatusPaymentRequired {
 			t.Fatalf("status=%d body=%s", out.Code, out.Body)
 		}
-		if runner.checkCalls != 1 || runner.releaseCalls != 1 || runner.lastReleaseRPM != 1 {
-			t.Fatalf("expected RPM+TPM release on 402, got check=%d release=%d rpmFlag=%d", runner.checkCalls, runner.releaseCalls, runner.lastReleaseRPM)
+		if runner.checkCalls != 0 || runner.releaseCalls != 0 {
+			t.Fatalf("expected zero rate-limit calls on 402, got check=%d release=%d", runner.checkCalls, runner.releaseCalls)
 		}
 	})
 

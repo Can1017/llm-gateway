@@ -1,5 +1,5 @@
 -- Release a Phase 1 reservation when a request fails before upstream execution
--- (e.g. balance precheck 402, no route 404/503, or explicit upstream rejection).
+-- (e.g. no route 404/503, or explicit upstream rejection).
 -- KEYS[1] = rate:apikey:{id}:rpm
 -- KEYS[2] = rate:apikey:{id}:tpm
 -- ARGV[1] = random_suffix (correlation key from Phase 1)
