@@ -82,19 +82,21 @@ func (r *Router) Route(ctx context.Context, req Request) (context.Context, Chann
 			return ctx, ChannelRoute{}, err
 		}
 	}
+	primary, fallback := r.candidatePools(req, mappings, modelType)
+	if len(primary) == 0 {
+		return ctx, ChannelRoute{}, ErrNoAvailableChannel
+	}
+	route := r.routeNamed
 	if modelType == config.ModelTypeCapability {
-		candidates, err := r.capabilityCandidates(req, mappings, modelType)
-		if err != nil {
-			return ctx, ChannelRoute{}, err
-		}
-		return r.routeCapability(ctx, req, candidates, modelType)
+		route = r.routeCapability
 	}
-
-	candidates, err := r.namedCandidates(req, mappings, modelType)
-	if err != nil {
-		return ctx, ChannelRoute{}, err
+	routed, channel, err := route(ctx, req, primary, modelType)
+	if len(fallback) > 0 && isRecoverableRouteError(err) {
+		// A stable pool has its own ring. Never carry a canary slot into it.
+		req.FailoverStep = false
+		return route(ctx, req, fallback, modelType)
 	}
-	return r.routeNamed(ctx, req, candidates, modelType)
+	return routed, channel, err
 }
 
 func (r *Router) routeNamed(
@@ -227,45 +229,31 @@ func excludedChannelSet(ids []int64) map[int64]struct{} {
 	return set
 }
 
-func (r *Router) capabilityCandidates(
-	req Request,
-	mappings []config.ModelMappingSnapshot,
-	modelType string,
-) ([]config.ModelMappingSnapshot, error) {
-	eligible := make([]config.ModelMappingSnapshot, 0, len(mappings))
-	for _, mapping := range mappings {
-		if !mappingEligible(req.TenantID, mapping) {
+// Select the traffic cohort before choosing a channel. Hash rings keep
+// unhealthy and tried nodes in place and skip them at lookup time.
+func (r *Router) candidatePools(req Request, mappings []config.ModelMappingSnapshot, modelType string) (primary, fallback []config.ModelMappingSnapshot) {
+	var stable, canary []config.ModelMappingSnapshot
+	for _, m := range mappings {
+		if !mappingEligible(req.TenantID, m) || m.Status == config.StatusDisabled || !mappingMatchesModelType(m, modelType) {
 			continue
 		}
-		if mapping.Status == config.StatusDisabled {
+		if modelType != config.ModelTypeCapability && (req.isExcluded(m.ChannelID) || (r.circuits != nil && r.circuits.IsOpen(m.ChannelID))) {
 			continue
 		}
-		if !mappingMatchesModelType(mapping, modelType) {
-			continue
-		}
-		eligible = append(eligible, mapping)
-	}
-	if len(eligible) == 0 {
-		return nil, ErrNoAvailableChannel
-	}
-
-	pool := eligible
-	if !req.ForceCanary {
-		stable := filterMappingsByCanary(eligible, false)
-		canary := filterMappingsByCanary(eligible, true)
-		if len(canary) > 0 && shouldUseCanaryPool(canary, r.randIntn, req.HashKey) {
-			pool = canary
-		} else if len(stable) > 0 {
-			pool = stable
-		}
-	} else {
-		canary := filterMappingsByCanary(eligible, true)
-		if len(canary) > 0 {
-			pool = canary
+		if m.CanaryPercent > 0 {
+			canary = append(canary, m)
+		} else {
+			stable = append(stable, m)
 		}
 	}
-
-	return pool, nil
+	affinity := ""
+	if modelType == config.ModelTypeCapability {
+		affinity = req.HashKey
+	}
+	if len(canary) > 0 && (len(stable) == 0 || req.ForceCanary || shouldUseCanaryPool(canary, r.randIntn, affinity)) {
+		return canary, stable
+	}
+	return stable, nil
 }
 
 func (r *Router) buildRoute(
@@ -316,53 +304,6 @@ func isRecoverableRouteError(err error) bool {
 		errors.Is(err, ErrNoAvailableChannel)
 }
 
-func (r *Router) namedCandidates(
-	req Request,
-	mappings []config.ModelMappingSnapshot,
-	modelType string,
-) ([]config.ModelMappingSnapshot, error) {
-	eligible := make([]config.ModelMappingSnapshot, 0, len(mappings))
-	for _, mapping := range mappings {
-		if !mappingEligible(req.TenantID, mapping) {
-			continue
-		}
-		if mapping.Status == config.StatusDisabled {
-			continue
-		}
-		if !mappingMatchesModelType(mapping, modelType) {
-			continue
-		}
-		if r.circuits != nil && r.circuits.IsOpen(mapping.ChannelID) {
-			continue
-		}
-		if req.isExcluded(mapping.ChannelID) {
-			continue
-		}
-		eligible = append(eligible, mapping)
-	}
-	if len(eligible) == 0 {
-		return nil, ErrNoAvailableChannel
-	}
-
-	pool := eligible
-	if !req.ForceCanary {
-		stable := filterMappingsByCanary(eligible, false)
-		canary := filterMappingsByCanary(eligible, true)
-		if len(canary) > 0 && shouldUseCanaryPool(canary, r.randIntn, "") {
-			pool = canary
-		} else if len(stable) > 0 {
-			pool = stable
-		}
-	} else {
-		canary := filterMappingsByCanary(eligible, true)
-		if len(canary) > 0 {
-			pool = canary
-		}
-	}
-
-	return pool, nil
-}
-
 func weightedIndex(pool []config.ModelMappingSnapshot, draw func(int) int) int {
 	if len(pool) == 1 {
 		return 0
@@ -395,17 +336,6 @@ func mappingEligible(tenantID int64, mapping config.ModelMappingSnapshot) bool {
 		return true
 	}
 	return *mapping.TenantID == tenantID
-}
-
-func filterMappingsByCanary(mappings []config.ModelMappingSnapshot, canary bool) []config.ModelMappingSnapshot {
-	filtered := make([]config.ModelMappingSnapshot, 0, len(mappings))
-	for _, mapping := range mappings {
-		isCanary := mapping.CanaryPercent > 0
-		if isCanary == canary {
-			filtered = append(filtered, mapping)
-		}
-	}
-	return filtered
 }
 
 func shouldUseCanaryPool(canaryMappings []config.ModelMappingSnapshot, randIntn func(int) int, affinity string) bool {

@@ -442,9 +442,9 @@ func TestCapabilityCanaryStableForAffinityKey(t *testing.T) {
 		var first int64
 		for _, ticket := range []int{0, 99} {
 			r.randIntn = func(int) int { return ticket }
-			pool, err := r.capabilityCandidates(req, mappings, config.ModelTypeCapability)
-			if err != nil || len(pool) != 1 {
-				t.Fatalf("pool=%v error=%v", pool, err)
+			pool, _ := r.candidatePools(req, mappings, config.ModelTypeCapability)
+			if len(pool) != 1 {
+				t.Fatalf("pool=%v", pool)
 			}
 			id := pool[0].ChannelID
 			if first != 0 && first != id {
@@ -456,5 +456,26 @@ func TestCapabilityCanaryStableForAffinityKey(t *testing.T) {
 	}
 	if len(seen) != 2 {
 		t.Fatal("canary split missing")
+	}
+}
+
+func TestCapabilityCanaryExhaustionFallsBackToStable(t *testing.T) {
+	values := map[string]string{
+		config.ModelMappingsRedisKey("chat"): `[{"channel_id":1,"model_type":"CAPABILITY","status":1,"canary_percent":100},{"channel_id":2,"model_type":"CAPABILITY","status":1}]`,
+		config.ChannelRedisKey(1):            `{"id":1,"status":1,"api_keys":[{"status":1,"upstream_key":"test"}]}`,
+		config.ChannelRedisKey(2):            `{"id":2,"status":1,"api_keys":[{"status":1,"upstream_key":"test"}]}`,
+	}
+	r := New(fakeConfigLoader{values: values}, nil)
+	req := Request{GatewayModelName: "chat", HashKey: "session"}
+	_, primary, err := r.Route(context.Background(), req)
+	if err != nil || primary.ChannelID != 1 {
+		t.Fatalf("primary=%d err=%v", primary.ChannelID, err)
+	}
+	req.ExcludeChannelIDs = []int64{1}
+	req.FailoverStep = true
+	req.FailoverFromRingIndex = primary.RingIndex
+	_, backup, err := r.Route(context.Background(), req)
+	if err != nil || backup.ChannelID != 2 {
+		t.Fatalf("backup=%d err=%v", backup.ChannelID, err)
 	}
 }
