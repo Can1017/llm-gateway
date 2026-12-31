@@ -254,6 +254,8 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			h.releaseReservation(ctx, true)
 			switch {
+			case errors.Is(err, router.ErrNamedModelForbidden):
+				writeOpenAIError(w, http.StatusForbidden, "model_access_denied", "This API key cannot access named models")
 			case errors.Is(err, router.ErrModelNotRoutable):
 				writeOpenAIError(w, http.StatusNotFound, "model_not_found", "The model '"+request.Model+"' does not exist or is not available")
 			case errors.Is(err, router.ErrNoAvailableChannel),

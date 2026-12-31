@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Always-Swiftie/ArkGateway/gateway/internal/auth"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/circuitbreaker"
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/config"
 )
@@ -75,6 +76,12 @@ func (r *Router) Route(ctx context.Context, req Request) (context.Context, Chann
 		return ctx, ChannelRoute{}, err
 	}
 
+	// The model may have changed since the admission check, including on failover.
+	if key, ok := auth.ApiKeyContextFromContext(ctx); ok {
+		if err := validateModelAccessTier(modelType, key.EffectiveModelAccessTier()); err != nil {
+			return ctx, ChannelRoute{}, err
+		}
+	}
 	if modelType == config.ModelTypeCapability {
 		candidates, err := r.capabilityCandidates(req, mappings, modelType)
 		if err != nil {
@@ -83,7 +90,7 @@ func (r *Router) Route(ctx context.Context, req Request) (context.Context, Chann
 		return r.routeCapability(ctx, req, candidates, modelType)
 	}
 
-	candidates, err := r.rankMappings(req, mappings, modelType)
+	candidates, err := r.namedCandidates(req, mappings, modelType)
 	if err != nil {
 		return ctx, ChannelRoute{}, err
 	}
@@ -97,7 +104,12 @@ func (r *Router) routeNamed(
 	modelType string,
 ) (context.Context, ChannelRoute, error) {
 	var lastErr error
-	for _, mapping := range candidates {
+	// The pool is request-local. Draw without replacement on stale config/key failures.
+	for len(candidates) > 0 {
+		index := weightedIndex(candidates, r.randIntn)
+		mapping := candidates[index]
+		candidates[index] = candidates[len(candidates)-1]
+		candidates = candidates[:len(candidates)-1]
 		route, err := r.buildRoute(ctx, mapping, modelType, req.HashKey)
 		if err == nil {
 			return WithChannelRoute(ctx, route), route, nil
@@ -241,7 +253,7 @@ func (r *Router) capabilityCandidates(
 	if !req.ForceCanary {
 		stable := filterMappingsByCanary(eligible, false)
 		canary := filterMappingsByCanary(eligible, true)
-		if len(canary) > 0 && shouldUseCanaryPool(canary, r.randIntn) {
+		if len(canary) > 0 && shouldUseCanaryPool(canary, r.randIntn, req.HashKey) {
 			pool = canary
 		} else if len(stable) > 0 {
 			pool = stable
@@ -304,7 +316,7 @@ func isRecoverableRouteError(err error) bool {
 		errors.Is(err, ErrNoAvailableChannel)
 }
 
-func (r *Router) rankMappings(
+func (r *Router) namedCandidates(
 	req Request,
 	mappings []config.ModelMappingSnapshot,
 	modelType string,
@@ -336,7 +348,7 @@ func (r *Router) rankMappings(
 	if !req.ForceCanary {
 		stable := filterMappingsByCanary(eligible, false)
 		canary := filterMappingsByCanary(eligible, true)
-		if len(canary) > 0 && shouldUseCanaryPool(canary, r.randIntn) {
+		if len(canary) > 0 && shouldUseCanaryPool(canary, r.randIntn, "") {
 			pool = canary
 		} else if len(stable) > 0 {
 			pool = stable
@@ -348,22 +360,25 @@ func (r *Router) rankMappings(
 		}
 	}
 
-	return sortMappingsByWeight(pool), nil
+	return pool, nil
 }
 
-func sortMappingsByWeight(mappings []config.ModelMappingSnapshot) []config.ModelMappingSnapshot {
-	sorted := append([]config.ModelMappingSnapshot(nil), mappings...)
-	for i := 0; i < len(sorted); i++ {
-		for j := i + 1; j < len(sorted); j++ {
-			leftWeight := normalizedWeight(sorted[i].Weight)
-			rightWeight := normalizedWeight(sorted[j].Weight)
-			if rightWeight > leftWeight ||
-				(rightWeight == leftWeight && sorted[j].ChannelID < sorted[i].ChannelID) {
-				sorted[i], sorted[j] = sorted[j], sorted[i]
-			}
+func weightedIndex(pool []config.ModelMappingSnapshot, draw func(int) int) int {
+	if len(pool) == 1 {
+		return 0
+	}
+	total := 0
+	for _, m := range pool {
+		total += normalizedWeight(m.Weight)
+	}
+	ticket := draw(total)
+	for i, m := range pool {
+		ticket -= normalizedWeight(m.Weight)
+		if ticket < 0 {
+			return i
 		}
 	}
-	return sorted
+	return len(pool) - 1
 }
 
 func (req Request) isExcluded(channelID int64) bool {
@@ -393,7 +408,7 @@ func filterMappingsByCanary(mappings []config.ModelMappingSnapshot, canary bool)
 	return filtered
 }
 
-func shouldUseCanaryPool(canaryMappings []config.ModelMappingSnapshot, randIntn func(int) int) bool {
+func shouldUseCanaryPool(canaryMappings []config.ModelMappingSnapshot, randIntn func(int) int, affinity string) bool {
 	maxPercent := 0
 	for _, mapping := range canaryMappings {
 		if mapping.CanaryPercent > maxPercent {
@@ -405,6 +420,9 @@ func shouldUseCanaryPool(canaryMappings []config.ModelMappingSnapshot, randIntn 
 	}
 	if maxPercent > 100 {
 		maxPercent = 100
+	}
+	if affinity != "" {
+		return int(fnv1a64("canary:"+affinity)%100) < maxPercent
 	}
 	return randIntn(100) < maxPercent
 }

@@ -47,7 +47,7 @@ func (s twoChHandlerStore) Get(_ context.Context, key string) (string, error) {
 	switch key {
 	case "config:model:mappings:probe":
 		raw, err := json.Marshal([]map[string]any{
-			{"id": 1, "status": 1, "channel_id": 101, "weight": 10, "upstream_model_name": "probe"},
+			{"id": 1, "status": 1, "channel_id": 101, "canary_percent": 100, "weight": 10, "upstream_model_name": "probe"},
 			{"id": 2, "status": 1, "channel_id": 102, "weight": 10, "upstream_model_name": "probe"},
 		})
 		return string(raw), err

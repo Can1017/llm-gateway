@@ -19,7 +19,7 @@ func (f fakeConfigLoader) Get(_ context.Context, key string) (string, error) {
 	return f.values[key], nil
 }
 
-func TestRouteSelectsHighestWeightStableMapping(t *testing.T) {
+func TestRouteSelectsWeightedStableMapping(t *testing.T) {
 	mappings := []config.ModelMappingSnapshot{
 		{ID: 1, ChannelID: 1, UpstreamModelName: "qwen-max", Weight: 10, Status: config.StatusEnabled},
 		{ID: 2, ChannelID: 2, UpstreamModelName: "deepseek-chat", Weight: 20, Status: config.StatusEnabled},
@@ -44,8 +44,8 @@ func TestRouteSelectsHighestWeightStableMapping(t *testing.T) {
 
 	r := New(loader, circuitbreaker.NewRegistry())
 	r.randIntn = func(n int) int {
-		if n == 100 {
-			return 99
+		if n == 30 {
+			return 29
 		}
 		return 0
 	}
@@ -404,4 +404,57 @@ func mustJSON(t *testing.T, value any) string {
 		t.Fatalf("json.Marshal: %v", err)
 	}
 	return string(data)
+}
+
+func TestNamedMappingWeightIntervals(t *testing.T) {
+	mappings := []config.ModelMappingSnapshot{
+		{ChannelID: 1, Status: 1, Weight: 1},
+		{ChannelID: 2, Status: 1, Weight: 3},
+	}
+	r := New(fakeConfigLoader{values: map[string]string{
+		config.ModelMappingsRedisKey("chat"): mustJSON(t, mappings),
+		config.ChannelRedisKey(1):            `{"id":1,"status":1,"api_keys":[{"status":1,"upstream_key":"test"}]}`,
+		config.ChannelRedisKey(2):            `{"id":2,"status":1,"api_keys":[{"status":1,"upstream_key":"test"}]}`,
+	}}, nil)
+	hits := map[int64]int{}
+	for ticket := 0; ticket < 4; ticket++ {
+		r.randIntn = func(n int) int { return ticket % n }
+		_, route, err := r.Route(context.Background(), Request{GatewayModelName: "chat"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hits[route.ChannelID]++
+	}
+	if hits[1] != 1 || hits[2] != 3 {
+		t.Fatalf("expected 1:3, got %v", hits)
+	}
+}
+
+func TestCapabilityCanaryStableForAffinityKey(t *testing.T) {
+	mappings := []config.ModelMappingSnapshot{
+		{ChannelID: 1, Status: 1, ModelType: config.ModelTypeCapability},
+		{ChannelID: 2, Status: 1, ModelType: config.ModelTypeCapability, CanaryPercent: 50},
+	}
+	r := New(nil, nil)
+	seen := map[int64]bool{}
+	for i := 0; i < 50; i++ {
+		req := Request{HashKey: itoa(i)}
+		var first int64
+		for _, ticket := range []int{0, 99} {
+			r.randIntn = func(int) int { return ticket }
+			pool, err := r.capabilityCandidates(req, mappings, config.ModelTypeCapability)
+			if err != nil || len(pool) != 1 {
+				t.Fatalf("pool=%v error=%v", pool, err)
+			}
+			id := pool[0].ChannelID
+			if first != 0 && first != id {
+				t.Fatal("canary pool drifted within session")
+			}
+			first = id
+			seen[id] = true
+		}
+	}
+	if len(seen) != 2 {
+		t.Fatal("canary split missing")
+	}
 }

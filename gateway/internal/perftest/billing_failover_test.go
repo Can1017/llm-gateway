@@ -46,7 +46,7 @@ func TestBillingAfterFailover(t *testing.T) {
 	}
 	kv := newMemoryKV(map[string]string{
 		key.RedisKey:                         `{"api_key_id":1,"tenant_id":1,"billing_scope":"TENANT","status":1,"model_access_tier":"NAMED_AND_CAPABILITY"}`,
-		config.ModelMappingsRedisKey("chat"): `[{"id":1,"channel_id":1,"weight":100,"status":1,"upstream_model_name":"chat"},{"id":2,"channel_id":2,"weight":10,"status":1,"upstream_model_name":"chat"}]`,
+		config.ModelMappingsRedisKey("chat"): `[{"id":1,"channel_id":1,"canary_percent":100,"weight":100,"status":1,"upstream_model_name":"chat"},{"id":2,"channel_id":2,"weight":10,"status":1,"upstream_model_name":"chat"}]`,
 	})
 	for i, url := range []string{primary.URL, backup.URL} {
 		kv.Set(config.ChannelRedisKey(int64(i+1)), fmt.Sprintf(`{"id":%d,"provider":"vendor-%d","base_url":%q,"status":1,"api_keys":[{"id":1,"upstream_key":"local","status":1}]}`, i+1, i+1, url))

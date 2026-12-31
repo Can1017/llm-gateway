@@ -110,3 +110,22 @@ func TestRouteRejectsMixedModelTypeMappings(t *testing.T) {
 		t.Fatalf("error = %v, want %v", err, ErrModelNotRoutable)
 	}
 }
+
+func TestRouteRechecksAccessAfterModelTypeChange(t *testing.T) {
+	key := config.ModelMappingsRedisKey("chat")
+	loader := fakeConfigLoader{values: map[string]string{
+		key:                       `[{"channel_id":1,"status":1,"model_type":"CAPABILITY"}]`,
+		config.ChannelRedisKey(1): `{"id":1,"status":1,"api_keys":[{"status":1,"upstream_key":"test"}]}`,
+	}}
+	r := New(loader, nil)
+	ctx := auth.WithApiKeyContext(context.Background(), auth.ApiKeyContext{ModelAccessTier: auth.ModelAccessTierCapabilityOnly})
+	req := Request{GatewayModelName: "chat"}
+	if err := r.ValidateModelAccess(ctx, req, auth.ModelAccessTierCapabilityOnly); err != nil {
+		t.Fatal(err)
+	}
+	loader.values[key] = `[{"channel_id":1,"status":1,"model_type":"NAMED"}]`
+	r.Cache().InvalidateAllModelMappings()
+	if _, _, err := r.Route(ctx, req); !errors.Is(err, ErrNamedModelForbidden) {
+		t.Fatalf("expected access denial, got %v", err)
+	}
+}
