@@ -31,7 +31,9 @@ end
 
 local tpm_used = 0
 if tpm_limit > 0 then
-  local tpm_members = redis.call('ZRANGEBYSCORE', tpm_key, window_start + 1, now)
+  -- Already pruned above. Include admitted requests whose gateway clock
+  -- was slightly ahead or whose command reached Redis before ours.
+  local tpm_members = redis.call('ZRANGE', tpm_key, 0, -1)
   for i = 1, #tpm_members do
     local tokens = string.match(tpm_members[i], ':(%d+)$')
     if tokens then

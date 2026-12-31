@@ -68,14 +68,25 @@ func (s *Subscriber) runOnce(ctx context.Context, reconnecting bool) error {
 
 	s.logger.Printf("config sync subscriber listening on %s", RedisGatewayConfigSyncTopic)
 
-	ch := pubsub.Channel()
+	// go-redis automatically reconnects without closing the message channel.
+	// Receive above consumed the initial acknowledgement. Subsequent
+	// subscribe acknowledgements mark a gap in this best-effort feed.
+	ch := pubsub.ChannelWithSubscriptions()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case msg, ok := <-ch:
+		case item, ok := <-ch:
 			if !ok {
 				return redis.ErrClosed
+			}
+			if ack, ok := item.(*redis.Subscription); ok && ack.Kind == "subscribe" {
+				s.handler.OnReconnect()
+				continue
+			}
+			msg, ok := item.(*redis.Message)
+			if !ok {
+				continue
 			}
 			event, err := ParseChangeEvent(msg.Payload)
 			if err != nil {

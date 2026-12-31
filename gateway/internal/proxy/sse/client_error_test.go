@@ -373,3 +373,21 @@ func itoa(v int64) string {
 		}
 	}()))))
 }
+
+func TestUncertainAuditKeepsOriginalHTTPMetadata(t *testing.T) {
+	a := router.ChannelRoute{ChannelID: 1, Provider: "A", UpstreamModelName: "probe", UpstreamKey: "k"}
+	b := router.ChannelRoute{ChannelID: 2, Provider: "B", UpstreamModelName: "probe", UpstreamKey: "k"}
+	p := NewProxy(Options{Router: router.New(twoChannelStoreForSSE{routes: []router.ChannelRoute{a, b}}, nil)})
+	attempt := func(_ context.Context, _ http.ResponseWriter, _ *http.Request, _ []byte, route router.ChannelRoute) (*attemptStats, error) {
+		if route.ChannelID == 1 {
+			return &attemptStats{UpstreamAccepted: true, UpstreamStatusCode: 200, UpstreamRequestID: "req-A"}, ErrFirstChunkTimeout
+		}
+		return &attemptStats{UpstreamStatusCode: 400, UpstreamRequestID: "req-B"}, &UpstreamClientError{StatusCode: 400}
+	}
+	_, err := p.failoverLoop(context.Background(), httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil),
+		Input{InitialRoute: a, RouteRequest: router.Request{GatewayModelName: "probe"}}, attempt, true)
+	s, ok := PartialStatsFromError(err)
+	if !ok || s.ChannelID != 1 || s.UpstreamStatusCode != 200 || s.UpstreamRequestID != "req-A" || len(s.Attempts) != 2 || s.Attempts[1].UpstreamRequestID != "req-B" {
+		t.Fatalf("mixed upstream audit: %+v, %v", s, err)
+	}
+}

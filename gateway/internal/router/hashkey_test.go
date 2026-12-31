@@ -107,8 +107,8 @@ func TestExtractSystemPromptContentDirectly(t *testing.T) {
     {"role": "user", "content": "hello"}
   ]
 }`)
-	got := string(extractSystemPromptContent(body))
-	if got != `"System prompt version A"` {
+	got := ExtractHashKey(nil, body, 1)
+	if got != sha256Hex(`"System prompt version A":`) {
 		t.Fatalf("extractSystemPromptContent = %q", got)
 	}
 }
@@ -205,4 +205,19 @@ func TestExtractHashKeyAnthropicStyleBodyUsesToolsFallback(t *testing.T) {
 
 func formatChatBody(template string, userMessage string) string {
 	return fmt.Sprintf(template, userMessage)
+}
+
+func TestFallbackAffinityIgnoresUserContentAndNestedTools(t *testing.T) {
+	a := []byte(`{"messages":[{"content":"sys","role":"system"},{"role":"user","content":"a","metadata":{"tools":["a"]}}],"tools":[{"type":"function"}]}`)
+	b := []byte(`{"messages":[{"role" : "system","content":"sys"},{"role":"user","content":"b"}],"tools":[{"type":"function"}]}`)
+	if ExtractHashKey(nil, a, 1) != ExtractHashKey(nil, b, 1) {
+		t.Fatal("same system prompt and top-level tools lost affinity")
+	}
+}
+
+func TestNoPrefixDoesNotPinAllRequestsToOneChannel(t *testing.T) {
+	body := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+	if ExtractHashKey(nil, body, 1) != "" {
+		t.Fatal("no affinity material should signal the router to spread traffic")
+	}
 }

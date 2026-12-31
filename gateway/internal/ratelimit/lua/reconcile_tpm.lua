@@ -2,6 +2,7 @@
 -- Enforces exact segment matching and idempotent dedup via a Redis Hash (done_key).
 -- KEYS[1] = rate:apikey:{id}:tpm
 -- KEYS[2] = rate:apikey:{id}:tpm:done (Hash: field=random_suffix, value="ts_ms:recorded_tokens")
+-- KEYS[3] = expiry index for individual done fields
 -- ARGV[1] = random_suffix (correlation key from Phase 1)
 -- ARGV[2] = actual_tokens
 -- ARGV[3] = now_ms
@@ -33,6 +34,17 @@ end
 local window_start = now - window_ms
 redis.call('ZREMRANGEBYSCORE', tpm_key, 0, window_start)
 
+-- Hash TTL alone is renewed forever for busy API keys. Bound cleanup work
+-- per request. Older two-key replay fixtures still use whole-key expiry.
+local expiry_key = KEYS[3]
+if expiry_key then
+  local expired = redis.call('ZRANGEBYSCORE', expiry_key, '-inf', '(' .. now, 'LIMIT', 0, 128)
+  if #expired > 0 then
+    redis.call('HDEL', done_key, unpack(expired))
+    redis.call('ZREM', expiry_key, unpack(expired))
+  end
+end
+
 local existing = redis.call('HGET', done_key, random_suffix)
 if existing then
   local rec_ts, rec_tokens = string.match(existing, '^(%d+):(%d+)$')
@@ -46,6 +58,15 @@ if done_ttl_sec < key_ttl then
   done_ttl_sec = key_ttl
 end
 
+local function mark_done()
+  redis.call('HSET', done_key, random_suffix, tostring(now) .. ':' .. tostring(actual_tokens))
+  redis.call('EXPIRE', done_key, done_ttl_sec)
+  if expiry_key then
+    redis.call('ZADD', expiry_key, now + done_ttl_ms, random_suffix)
+    redis.call('EXPIRE', expiry_key, done_ttl_sec)
+  end
+end
+
 local needle = ':' .. random_suffix .. ':'
 local members = redis.call('ZRANGE', tpm_key, 0, -1, 'WITHSCORES')
 for i = 1, #members, 2 do
@@ -56,8 +77,7 @@ for i = 1, #members, 2 do
     local new_member = tostring(orig_score) .. ':' .. random_suffix .. ':' .. tostring(actual_tokens)
     redis.call('ZADD', tpm_key, tonumber(orig_score), new_member)
     redis.call('EXPIRE', tpm_key, key_ttl)
-    redis.call('HSET', done_key, random_suffix, tostring(now) .. ':' .. tostring(actual_tokens))
-    redis.call('EXPIRE', done_key, done_ttl_sec)
+    mark_done()
     return {1, actual_tokens}
   end
 end
@@ -69,8 +89,7 @@ if actual_tokens > 0 then
   local penalty_member = tostring(now) .. ':' .. random_suffix .. ':' .. tostring(actual_tokens)
   redis.call('ZADD', tpm_key, now, penalty_member)
   redis.call('EXPIRE', tpm_key, key_ttl)
-  redis.call('HSET', done_key, random_suffix, tostring(now) .. ':' .. tostring(actual_tokens))
-  redis.call('EXPIRE', done_key, done_ttl_sec)
+  mark_done()
   return {2, actual_tokens}
 end
 

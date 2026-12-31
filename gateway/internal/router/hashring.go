@@ -120,7 +120,7 @@ func (ring *ConsistentHashRing) NextHealthy(
 		}
 		start = next
 	}
-	
+
 	channelID, ringIndex, ok := ring.selectFromIndex(start, skip)
 	if !ok {
 		return 0, startRingIndex, ErrHashRingExhausted
@@ -190,5 +190,10 @@ func hashVnode(channelID int64, replica int) uint64 {
 func fnv1a64(value string) uint64 {
 	hasher := fnv.New64a()
 	_, _ = hasher.Write([]byte(value))
-	return hasher.Sum64()
+	// Sequential decimal replica IDs share long prefixes. Mix the high
+	// bits too, or a few adjacent replicas own most of the circle.
+	x := hasher.Sum64()
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return x ^ (x >> 31)
 }

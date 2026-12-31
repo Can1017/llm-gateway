@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -39,67 +41,75 @@ func loadOrInitMap(p *atomic.Pointer[sync.Map]) *sync.Map {
 	return p.Load()
 }
 
-func (c *LocalCache) GetModelMappings(
-	ctx context.Context,
-	loader ConfigLoader,
-	gatewayModelName string,
-) ([]config.ModelMappingSnapshot, error) {
-	if value, ok := loadOrInitMap(&c.modelMappings).Load(gatewayModelName); ok {
-		return value.([]config.ModelMappingSnapshot), nil
+// Load into a slot obtained BEFORE the Redis read. Delete and full-map swaps
+// detach that slot, so an in-flight miss cannot resurrect an invalidated value.
+func snapshot[T any](ctx context.Context, entries *sync.Map, key any, loader ConfigLoader, redisKey func() string) (*T, error) {
+	rawSlot, ok := entries.Load(key)
+	if !ok {
+		rawSlot, _ = entries.LoadOrStore(key, new(atomic.Pointer[T]))
 	}
+	slot := rawSlot.(*atomic.Pointer[T])
+	if value := slot.Load(); value != nil {
+		return value, nil
+	}
+	raw, err := loader.Get(ctx, redisKey())
+	if err != nil || raw == "" {
+		entries.CompareAndDelete(key, slot)
+		return nil, err
+	}
+	var value T
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		entries.CompareAndDelete(key, slot)
+		return nil, err
+	}
+	slot.CompareAndSwap(nil, &value)
+	return slot.Load(), nil
+}
 
-	raw, err := loader.Get(ctx, config.ModelMappingsRedisKey(gatewayModelName))
+func (c *LocalCache) GetModelMappings(ctx context.Context, loader ConfigLoader, name string) ([]config.ModelMappingSnapshot, error) {
+	value, err := snapshot[[]config.ModelMappingSnapshot](ctx, loadOrInitMap(&c.modelMappings), name, loader, func() string { return config.ModelMappingsRedisKey(name) })
 	if err != nil {
 		return nil, fmt.Errorf("load model mappings: %w", err)
 	}
-	if raw == "" {
+	if value == nil {
 		return nil, nil
 	}
-
-	var mappings []config.ModelMappingSnapshot
-	if err := json.Unmarshal([]byte(raw), &mappings); err != nil {
-		return nil, fmt.Errorf("decode model mappings: %w", err)
-	}
-
-	loadOrInitMap(&c.modelMappings).Store(gatewayModelName, mappings)
-	return mappings, nil
+	return *value, nil
 }
 
-func (c *LocalCache) GetHashRing(gatewayModelName string, mappings []config.ModelMappingSnapshot) *ConsistentHashRing {
-	if value, ok := loadOrInitMap(&c.hashRings).Load(gatewayModelName); ok {
-		return value.(*ConsistentHashRing)
+// Only channels and weights affect ring construction. Tenants sharing a pool
+// share the ring, while different tenant/canary pools get distinct entries.
+func (c *LocalCache) GetHashRing(name string, mappings []config.ModelMappingSnapshot) *ConsistentHashRing {
+	entries := loadOrInitMap(&c.hashRings)
+	pools, ok := entries.Load(name)
+	if !ok {
+		pools, _ = entries.LoadOrStore(name, new(sync.Map))
 	}
-
-	ring := BuildHashRingFromMappings(mappings)
-	loadOrInitMap(&c.hashRings).Store(gatewayModelName, ring)
-	return ring
+	rings := pools.(*sync.Map)
+	var key strings.Builder
+	for _, m := range mappings {
+		key.WriteString(strconv.FormatInt(m.ChannelID, 10))
+		key.WriteByte(':')
+		key.WriteString(strconv.Itoa(normalizedWeight(m.Weight)))
+		key.WriteByte(',')
+	}
+	value, ok := rings.Load(key.String())
+	if !ok {
+		value, _ = rings.LoadOrStore(key.String(), BuildHashRingFromMappings(mappings))
+	}
+	return value.(*ConsistentHashRing)
 }
 
-func (c *LocalCache) GetChannel(
-	ctx context.Context,
-	loader ConfigLoader,
-	channelID int64,
-) (*config.ChannelConfigSnapshot, error) {
-	if value, ok := loadOrInitMap(&c.channels).Load(channelID); ok {
-		snapshot := value.(config.ChannelConfigSnapshot)
-		return &snapshot, nil
-	}
-
-	raw, err := loader.Get(ctx, config.ChannelRedisKey(channelID))
+func (c *LocalCache) GetChannel(ctx context.Context, loader ConfigLoader, id int64) (*config.ChannelConfigSnapshot, error) {
+	value, err := snapshot[config.ChannelConfigSnapshot](ctx, loadOrInitMap(&c.channels), id, loader, func() string { return config.ChannelRedisKey(id) })
 	if err != nil {
 		return nil, fmt.Errorf("load channel config: %w", err)
 	}
-	if raw == "" {
+	if value == nil {
 		return nil, nil
 	}
-
-	var snapshot config.ChannelConfigSnapshot
-	if err := json.Unmarshal([]byte(raw), &snapshot); err != nil {
-		return nil, fmt.Errorf("decode channel config: %w", err)
-	}
-
-	loadOrInitMap(&c.channels).Store(channelID, snapshot)
-	return &snapshot, nil
+	copy := *value
+	return &copy, nil
 }
 
 func (c *LocalCache) InvalidateModelMappings(gatewayModelName string) {
@@ -114,30 +124,6 @@ func (c *LocalCache) InvalidateAllModelMappings() {
 
 func (c *LocalCache) InvalidateChannel(channelID int64) {
 	loadOrInitMap(&c.channels).Delete(channelID)
-}
-
-// RingLenForTest returns cached hash ring vnode count for diagnostics in tests.
-func (c *LocalCache) RingLenForTest(gatewayModelName string) int {
-	if value, ok := loadOrInitMap(&c.hashRings).Load(gatewayModelName); ok {
-		return value.(*ConsistentHashRing).Len()
-	}
-	return -1
-}
-
-// LookupRingGet returns the channel selected by the cached hash ring for diagnostics.
-func (c *LocalCache) LookupRingGet(gatewayModelName, hashKey string) (int64, bool) {
-	if value, ok := loadOrInitMap(&c.hashRings).Load(gatewayModelName); ok {
-		return value.(*ConsistentHashRing).Get(hashKey)
-	}
-	return 0, false
-}
-
-// getHashRingForTest returns the cached ring instance for diagnostics.
-func (c *LocalCache) getHashRingForTest(gatewayModelName string) *ConsistentHashRing {
-	if value, ok := loadOrInitMap(&c.hashRings).Load(gatewayModelName); ok {
-		return value.(*ConsistentHashRing)
-	}
-	return nil
 }
 
 func (c *LocalCache) Clear() {

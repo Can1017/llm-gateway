@@ -58,4 +58,18 @@ class CostCalculatorTest {
         // 20 * 1 + 5 * 2 = 30
         assertEquals(30L, calculator.computeEventCost("chat", 1L, price, event));
     }
+
+    @Test
+    void avoidsIntermediateLongOverflowAndRejectsUnrepresentableCosts() {
+        ModelPriceSnapshot price = new ModelPriceSnapshot(
+                1L, "chat", 1L, 10_000_000_000L, 0L, 0L, 0L, "CNY", 1);
+        WindowAccumulator.AccumulatorSnapshot snapshot = new WindowAccumulator.AccumulatorSnapshot(
+                0L, 1_000_000_000L, 0L, 0L, 1L, Set.of("evt-1"), "TENANT", null);
+        assertEquals(10_000_000_000_000L, calculator.computeCost("chat", 1L, price, snapshot));
+
+        ModelPriceSnapshot tooLarge = new ModelPriceSnapshot(
+                1L, "chat", 1L, Long.MAX_VALUE, 0L, 0L, 0L, "CNY", 1);
+        org.junit.jupiter.api.Assertions.assertThrows(ArithmeticException.class,
+                () -> calculator.computeCost("chat", 1L, tooLarge, snapshot));
+    }
 }

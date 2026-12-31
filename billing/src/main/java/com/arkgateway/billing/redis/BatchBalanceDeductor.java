@@ -39,7 +39,7 @@ public class BatchBalanceDeductor {
         }
 
         @SuppressWarnings("unchecked")
-        List<Long> raw = stringRedisTemplate.execute(
+        List<?> raw = stringRedisTemplate.execute(
                 deductScript,
                 Collections.singletonList("billing:batch:deduct"),
                 args.toArray(new String[0])
@@ -84,7 +84,7 @@ public class BatchBalanceDeductor {
             args.add(row.ledgerNo());
         }
         @SuppressWarnings("unchecked")
-        List<Long> raw = stringRedisTemplate.execute(
+        List<?> raw = stringRedisTemplate.execute(
                 deductScript,
                 Collections.singletonList("billing:batch:deduct"),
                 args.toArray(new String[0])
@@ -112,6 +112,13 @@ public class BatchBalanceDeductor {
     private long requireLong(Object value) {
         if (value instanceof Number number) {
             return number.longValue();
+        }
+        if (value instanceof String decimal) {
+            try {
+                return Long.parseLong(decimal);
+            } catch (NumberFormatException ex) {
+                throw new IllegalStateException("invalid integer in Redis debit reply", ex);
+            }
         }
         throw new IllegalStateException("unexpected non-numeric redis deduct response value=" + value);
     }

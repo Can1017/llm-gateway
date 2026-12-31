@@ -110,6 +110,7 @@ func (l *Limiter) ReconcileTPMWithStatus(ctx context.Context, apiKeyID int64, ra
 	raw, err := l.evalScript(ctx, "reconcile_tpm", reconcileTPMLua, []string{
 		tpmRedisKey(apiKeyID),
 		tpmDoneRedisKey(apiKeyID),
+		tpmDoneRedisKey(apiKeyID) + ":expiry",
 	}, randomSuffix,
 		actualTokens,
 		nowMillis,

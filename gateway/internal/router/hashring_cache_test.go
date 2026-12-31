@@ -1,6 +1,7 @@
 package router
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/config"
@@ -30,4 +31,26 @@ func TestGetHashRingMatchesDirectBuild(t *testing.T) {
 			t.Fatalf("hash %s: cached=%d direct=%d", hashKey[:8], fromCached, fromDirect)
 		}
 	}
+}
+
+// Single-pool diagnostics used by the routing tests.
+func (c *LocalCache) getHashRingForTest(name string) (ring *ConsistentHashRing) {
+	if pools, ok := loadOrInitMap(&c.hashRings).Load(name); ok {
+		pools.(*sync.Map).Range(func(_, v any) bool { ring = v.(*ConsistentHashRing); return false })
+	}
+	return ring
+}
+
+func (c *LocalCache) RingLenForTest(name string) int {
+	if ring := c.getHashRingForTest(name); ring != nil {
+		return ring.Len()
+	}
+	return -1
+}
+
+func (c *LocalCache) LookupRingGet(name, key string) (int64, bool) {
+	if ring := c.getHashRingForTest(name); ring != nil {
+		return ring.Get(key)
+	}
+	return 0, false
 }

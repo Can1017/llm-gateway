@@ -41,9 +41,18 @@ func (p *Proxy) failoverLoop(
 	failoverFromRingIndex := router.HashRingIndexUnset
 	var (
 		uncertainRecord *AttemptRecord
+		uncertainStats  attemptStats
 		uncertainReason string
 		lastErr         error
 	)
+
+	rememberUncertain := func(rec AttemptRecord, partial *attemptStats, reason string) {
+		uncertainRecord = &rec
+		if partial != nil {
+			uncertainStats = *partial
+		}
+		uncertainReason = reason
+	}
 
 	finalizeFailure := func(err error, fallbackReason string) error {
 		stats.DurationMs = time.Since(startedAt).Milliseconds()
@@ -54,6 +63,10 @@ func (p *Proxy) failoverLoop(
 			stats.ChannelID = uncertainRecord.ChannelID
 			stats.Provider = uncertainRecord.UpstreamProvider
 			stats.UsageReason = uncertainReason
+			stats.applyAttemptStats(&uncertainStats)
+			stats.TTFBMs = uncertainStats.TTFBMs
+			stats.UpstreamStatusCode = uncertainRecord.HTTPStatus
+			stats.UpstreamRequestID = uncertainRecord.UpstreamRequestID
 		} else if stats.UsageReason == "" {
 			stats.UsageReason = fallbackReason
 		}
@@ -151,6 +164,7 @@ func (p *Proxy) failoverLoop(
 		if attemptStats != nil {
 			stats.TTFBMs = attemptStats.TTFBMs
 			stats.UpstreamStatusCode = attemptStats.UpstreamStatusCode
+			stats.UpstreamRequestID = attemptStats.UpstreamRequestID
 			stats.applyAttemptStats(attemptStats)
 		}
 		stats.DurationMs = time.Since(startedAt).Milliseconds()
@@ -194,9 +208,7 @@ func (p *Proxy) failoverLoop(
 			rec.Outcome = UsageReasonUpstreamTimeout
 			stats.Attempts = append(stats.Attempts, rec)
 			if uncertainRecord == nil {
-				copyRec := rec
-				uncertainRecord = &copyRec
-				uncertainReason = UsageReasonUpstreamTimeout
+				rememberUncertain(rec, attemptStats, UsageReasonUpstreamTimeout)
 			}
 			stats.HasUncertainAttempt = true
 			reason = circuitbreaker.FailureFirstChunkTimeout
@@ -209,9 +221,7 @@ func (p *Proxy) failoverLoop(
 			rec.Outcome = UsageReasonEmptyStream
 			stats.Attempts = append(stats.Attempts, rec)
 			if uncertainRecord == nil {
-				copyRec := rec
-				uncertainRecord = &copyRec
-				uncertainReason = UsageReasonEmptyStream
+				rememberUncertain(rec, attemptStats, UsageReasonEmptyStream)
 			}
 			stats.HasUncertainAttempt = true
 			reason = circuitbreaker.FailureUpstreamHTTP
@@ -221,9 +231,7 @@ func (p *Proxy) failoverLoop(
 			rec.Outcome = UsageReasonUpstreamFailed
 			stats.Attempts = append(stats.Attempts, rec)
 			if attemptStats != nil && attemptStats.UpstreamAccepted && uncertainRecord == nil {
-				copyRec := rec
-				uncertainRecord = &copyRec
-				uncertainReason = UsageReasonUpstreamFailed
+				rememberUncertain(rec, attemptStats, UsageReasonUpstreamFailed)
 				stats.HasUncertainAttempt = true
 			}
 			reason = circuitbreaker.FailureUpstreamHTTP
@@ -236,9 +244,7 @@ func (p *Proxy) failoverLoop(
 				rec.Outcome = outcome
 				stats.Attempts = append(stats.Attempts, rec)
 				if uncertainRecord == nil {
-					copyRec := rec
-					uncertainRecord = &copyRec
-					uncertainReason = outcome
+					rememberUncertain(rec, attemptStats, outcome)
 				}
 				stats.HasUncertainAttempt = true
 				if p.circuits != nil {

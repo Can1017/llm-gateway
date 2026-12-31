@@ -168,7 +168,11 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		GatewayModelName: request.Model,
 		TenantID:         apiKeyContext.TenantId,
 		ForceCanary:      strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Canary")), "true"),
-		HashKey:          router.ExtractHashKey(r, bodyBytes, apiKeyContext.TenantId),
+		HashKey:          router.AffinityKey(r, request.Messages, request.Tools, apiKeyContext.TenantId),
+	}
+
+	if routeRequest.HashKey == "" {
+		routeRequest.HashKey = traceID
 	}
 
 	// 余额预检（先做只读余额快检，避免欠费请求触发限流预扣与回滚）

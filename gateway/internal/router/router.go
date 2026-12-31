@@ -128,7 +128,7 @@ func (r *Router) routeCapability(
 		mappingByChannel[mapping.ChannelID] = mapping
 	}
 
-	ring := r.cache.GetHashRing(req.GatewayModelName, candidates)
+	ring := r.cache.GetHashRing(strings.TrimSpace(req.GatewayModelName), candidates)
 	skip := r.capabilitySkipFunc(req)
 	tried := excludedChannelSet(req.ExcludeChannelIDs)
 	if tried == nil {
@@ -140,7 +140,10 @@ func (r *Router) routeCapability(
 	var ringIndex int
 	var ok bool
 
-	if req.FailoverStep {
+	// A hot update or a canary pool change can invalidate the old index.
+	// Only advance it if it still identifies the failed channel on this ring.
+	if req.FailoverStep && req.FailoverFromRingIndex >= 0 && req.FailoverFromRingIndex < ring.Len() &&
+		len(req.ExcludeChannelIDs) > 0 && ring.nodes[req.FailoverFromRingIndex].channelID == req.ExcludeChannelIDs[len(req.ExcludeChannelIDs)-1] {
 		var err error
 		channelID, ringIndex, err = ring.NextHealthy(req.FailoverFromRingIndex, tried, isHealthy)
 		if err != nil {

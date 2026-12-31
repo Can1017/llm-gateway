@@ -54,10 +54,10 @@ func (f *fakeScriptRunner) EvalSHA(_ context.Context, _ string, keys []string, a
 	if len(keys) == 2 && len(args) == 4 && f.releaseResult != nil {
 		return f.releaseResult, nil
 	}
-	if len(keys) == 2 && len(args) == 6 && f.reconcileResult != nil {
+	if len(keys) == 3 && len(args) == 6 && f.reconcileResult != nil {
 		return f.reconcileResult, nil
 	}
-	if len(keys) != 2 {
+	if len(keys) != 2 && !(len(keys) == 3 && len(args) == 6) {
 		return nil, errors.New("unexpected key count")
 	}
 	return f.result, nil
@@ -140,7 +140,7 @@ func TestReconcileTPMInvokesScript(t *testing.T) {
 	if runner.calls != 1 {
 		t.Fatalf("calls = %d, want 1", runner.calls)
 	}
-	if len(runner.lastKeys) != 2 || runner.lastKeys[0] != "rate:apikey:42:tpm" || runner.lastKeys[1] != "rate:apikey:42:tpm:done" {
+	if len(runner.lastKeys) != 3 || runner.lastKeys[2] != "rate:apikey:42:tpm:done:expiry" || runner.lastKeys[0] != "rate:apikey:42:tpm" || runner.lastKeys[1] != "rate:apikey:42:tpm:done" {
 		t.Fatalf("keys = %v", runner.lastKeys)
 	}
 	if len(runner.lastArgs) != 6 || runner.lastArgs[0] != "abc123" || runner.lastArgs[1] != 640 {

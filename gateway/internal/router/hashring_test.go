@@ -119,7 +119,12 @@ func TestConsistentHashRingSkipFailedChannelMigratesTraffic(t *testing.T) {
 		assigned[hashKey] = channelID
 	}
 
-	migratedToChannel2 := 0
+	// Removing channel 1 must have the same effect as skipping it on
+	// the full ring. Numeric channel IDs do not imply clockwise adjacency.
+	remaining := NewConsistentHashRing()
+	remaining.Add(2, 10, DefaultVnodeCount)
+	remaining.Add(3, 10, DefaultVnodeCount)
+	remaining.Build()
 	migratedFromChannel1 := 0
 	excluded := map[int64]struct{}{1: {}}
 	for hashKey, primary := range assigned {
@@ -138,18 +143,15 @@ func TestConsistentHashRingSkipFailedChannelMigratesTraffic(t *testing.T) {
 		if fallback == 1 {
 			t.Fatalf("NextHealthy should not return excluded channel")
 		}
-		if fallback == 2 {
-			migratedToChannel2++
+		if want, ok := remaining.Get(hashKey); !ok || fallback != want {
+			t.Fatalf("key %q: failed over to %d, want clockwise successor %d", hashKey, fallback, want)
 		}
 	}
 
 	if migratedFromChannel1 == 0 {
 		t.Fatal("expected some keys to map to channel 1")
 	}
-	ratio := float64(migratedToChannel2) / float64(migratedFromChannel1)
-	if ratio < 0.5 {
-		t.Fatalf("too few keys migrated to adjacent channel 2: %.3f", ratio)
-	}
+
 }
 
 func TestBuildHashRingFromMappingsUsesChannelWeight(t *testing.T) {
@@ -195,4 +197,26 @@ func itoa(value int) string {
 		buf[i], buf[j] = buf[j], buf[i]
 	}
 	return string(buf)
+}
+
+func TestEqualWeightSessionDistribution(t *testing.T) {
+	ring := NewConsistentHashRing()
+	for id := int64(1); id <= 3; id++ {
+		ring.Add(id, 10, DefaultVnodeCount)
+	}
+	ring.Build()
+	var hits [4]int
+	for i := 0; i < 10000; i++ {
+		id, ok := ring.Get(ExtractHashKey(httpNewRequestForTest(i), nil, 1))
+		if !ok {
+			t.Fatal("empty ring")
+		}
+		hits[id]++
+	}
+	t.Logf("10000 distinct sessions, equal weights: %v", hits[1:])
+	for _, n := range hits[1:] {
+		if n < 2500 || n > 4200 {
+			t.Fatalf("skewed session distribution: %v", hits[1:])
+		}
+	}
 }

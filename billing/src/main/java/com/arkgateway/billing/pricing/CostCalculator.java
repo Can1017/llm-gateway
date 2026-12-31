@@ -5,6 +5,8 @@ import com.arkgateway.billing.domain.ModelPriceSnapshot;
 import com.arkgateway.billing.domain.WindowAccumulator;
 import org.springframework.stereotype.Component;
 
+import java.math.BigInteger;
+
 @Component
 public class CostCalculator {
 
@@ -14,10 +16,10 @@ public class CostCalculator {
         }
 
         long cost = 0;
-        cost += scaledCost(snapshot.promptCacheHitTokens(), price.promptPriceCacheHitPer1m());
-        cost += scaledCost(snapshot.promptCacheMissTokens(), price.promptPricePer1m());
-        cost += scaledCost(snapshot.promptCacheWriteTokens(), price.promptPriceCacheWritePer1m());
-        cost += scaledCost(snapshot.completionTokens(), price.completionPricePer1m());
+        cost = Math.addExact(cost, scaledCost(snapshot.promptCacheHitTokens(), price.promptPriceCacheHitPer1m()));
+        cost = Math.addExact(cost, scaledCost(snapshot.promptCacheMissTokens(), price.promptPricePer1m()));
+        cost = Math.addExact(cost, scaledCost(snapshot.promptCacheWriteTokens(), price.promptPriceCacheWritePer1m()));
+        cost = Math.addExact(cost, scaledCost(snapshot.completionTokens(), price.completionPricePer1m()));
         return cost;
     }
 
@@ -37,10 +39,10 @@ public class CostCalculator {
             throw new IllegalStateException("cache-write price missing for model=" + modelName + " channelId=" + channelId);
         }
         long cost = 0;
-        cost += scaledCost(Math.max(0, event.promptCacheHitTokens()), price.promptPriceCacheHitPer1m());
-        cost += scaledCost(event.effectivePromptCacheMissTokens(), price.promptPricePer1m());
-        cost += scaledCost(Math.max(0, event.promptCacheWriteTokens()), price.promptPriceCacheWritePer1m());
-        cost += scaledCost(event.safeCompletionTokens(), price.completionPricePer1m());
+        cost = Math.addExact(cost, scaledCost(Math.max(0, event.promptCacheHitTokens()), price.promptPriceCacheHitPer1m()));
+        cost = Math.addExact(cost, scaledCost(event.effectivePromptCacheMissTokens(), price.promptPricePer1m()));
+        cost = Math.addExact(cost, scaledCost(Math.max(0, event.promptCacheWriteTokens()), price.promptPriceCacheWritePer1m()));
+        cost = Math.addExact(cost, scaledCost(event.safeCompletionTokens(), price.completionPricePer1m()));
         return cost;
     }
 
@@ -48,6 +50,11 @@ public class CostCalculator {
         if (tokens <= 0 || pricePer1m == null || pricePer1m <= 0) {
             return 0;
         }
-        return tokens * pricePer1m / 1_000_000L;
+        if (tokens <= Long.MAX_VALUE / pricePer1m) {
+            return tokens * pricePer1m / 1_000_000L;
+        }
+        // Preserve per-tier truncation even when only the intermediate product overflows.
+        return BigInteger.valueOf(tokens).multiply(BigInteger.valueOf(pricePer1m))
+                .divide(BigInteger.valueOf(1_000_000L)).longValueExact();
     }
 }
