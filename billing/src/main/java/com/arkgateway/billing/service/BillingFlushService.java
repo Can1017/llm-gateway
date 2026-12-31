@@ -79,6 +79,10 @@ public class BillingFlushService {
 
         Map<LedgerGroupKey, List<BatchBalanceDeductor.EventCharge>> groupMap = new LinkedHashMap<>();
         List<BatchBalanceDeductor.EventCharge> allCharges = new ArrayList<>();
+        // A notification arriving mid-flush must not split the price for one model/channel.
+        // Do not retain snapshots across flushes: Pub/Sub delivery is best effort.
+        record PriceKey(String model, long channel) {}
+        Map<PriceKey, ModelPriceSnapshot> batchPrices = new LinkedHashMap<>();
 
         for (Map.Entry<AggregateKey, WindowAccumulator> entry : snapshot.entrySet()) {
             AggregateKey key = entry.getKey();
@@ -93,7 +97,9 @@ public class BillingFlushService {
                 if (existing != null) {
                     eventCost = existing.costUnits();
                 } else {
-                    ModelPriceSnapshot price = modelPriceCache.get(key.modelName(), key.channelId());
+                    ModelPriceSnapshot price = batchPrices.computeIfAbsent(
+                            new PriceKey(key.modelName(), key.channelId()),
+                            k -> modelPriceCache.get(k.model(), k.channel()));
                     if (price == null || !price.hasRequiredPrices()) {
                         throw new IllegalStateException(
                                 "model price cache miss or incomplete model=" + key.modelName()
@@ -227,7 +233,7 @@ public class BillingFlushService {
                 miss += ev.effectivePromptCacheMissTokens();
                 write += Math.max(0, ev.promptCacheWriteTokens());
                 completion += ev.safeCompletionTokens();
-                totalCost += charge.costUnits();
+                totalCost = Math.addExact(totalCost, charge.costUnits());
                 count++;
             }
             if (count == 0) {

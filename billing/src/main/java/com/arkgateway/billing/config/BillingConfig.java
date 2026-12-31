@@ -1,6 +1,10 @@
 package com.arkgateway.billing.config;
 
+import com.arkgateway.billing.pricing.PriceChangeListener;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
+import org.springframework.data.redis.listener.ChannelTopic;
+import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.context.annotation.Bean;
@@ -16,6 +20,15 @@ public class BillingConfig {
     @Bean
     public ObjectMapper objectMapper() {
         return new ObjectMapper().findAndRegisterModules();
+    }
+
+    @Bean
+    public RedisMessageListenerContainer priceSubscriptions(RedisConnectionFactory connectionFactory,
+                                                            PriceChangeListener listener) {
+        RedisMessageListenerContainer container = new RedisMessageListenerContainer();
+        container.setConnectionFactory(connectionFactory);
+        container.addMessageListener(listener, new ChannelTopic("gateway-config-sync"));
+        return container;
     }
 
     @Bean

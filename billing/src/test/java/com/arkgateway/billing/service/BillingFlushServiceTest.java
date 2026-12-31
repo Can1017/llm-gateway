@@ -40,6 +40,24 @@ import static org.mockito.Mockito.when;
 class BillingFlushServiceTest {
 
     @Test
+    void sameBatchUsesOnePricePerChannelButNextBatchReloads() {
+        ModelPriceCache prices = mock(ModelPriceCache.class);
+        when(prices.get("chat", 1L)).thenReturn(price1M2M(), null);
+        BillingMySqlCommitter committer = mock(BillingMySqlCommitter.class);
+        when(committer.commit(anyList(), anyList(), any())).thenReturn(
+                new BillingEventArchiveWriter.ArchiveOutcome(emptyIdentitySet(), List.of(), List.of(), List.of()));
+        BillingFlushService service = new BillingFlushService(prices, new CostCalculator(),
+                mock(BatchBalanceDeductor.class), committer, new BillingOffsetTracker());
+        AggregateKey key = new AggregateKey(1L, 1L, "chat", 1L, "2026-12-27T10");
+        WindowAccumulator acc = new WindowAccumulator();
+        acc.accumulate(event("a", "r1", 20, 5));
+        acc.accumulate(event("b", "r2", 20, 5));
+        service.flushSnapshot(Map.of(key, acc), List.of(), Map.of());
+        verify(prices).get("chat", 1L);
+        assertThrows(IllegalStateException.class, () -> service.flushSnapshot(Map.of(key, acc), List.of(), Map.of()));
+    }
+
+    @Test
     void buildsStableLedgerNoFromAggregateKeyAndEventIds() {
         AggregateKey key = new AggregateKey(10L, 20L, "text-budget", 3L, "2026-07-12T07");
         WindowAccumulator.AccumulatorSnapshot first = snapshot(Set.of("evt-2", "evt-1"));
