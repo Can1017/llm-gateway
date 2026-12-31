@@ -25,7 +25,8 @@
 | `Authorization` | 是 | `Bearer <gateway-api-key>` |
 | `Content-Type` | 是 | `application/json` |
 | `X-Request-Id` | 否 | 租户内的账务去重键，不缓存响应，也不阻止重复调用上游 |
-| `X-Agent-Id` / `X-Session-Id` | 否 | 两者同时提供时与租户 ID 组成能力模型亲和键 |
+| `X-Agent-Id` / `X-Session-Id` | 否 | 同时提供时和租户 ID 组成能力模型亲和键，否则取系统消息和工具前缀，二者皆空时使用本次追踪 ID |
+| `X-Canary` | 否 | `true` 时优先使用灰度池，灰度不可用时可回退稳定池 |
 
 **响应头**
 

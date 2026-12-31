@@ -27,7 +27,7 @@ Client / AI Agent
 │  Java Billing Engine (:8082)  计费面                      │
 │  双缓冲聚合 → MySQL 三态锁账 → Redis Lua 扣费 → 提交位移   │
 └───────────────────────────┬─────────────────────────────┘
-                            │ Redis 快照，路由变更通过 Pub/Sub 通知
+                            │ Redis 快照，路由与价格变更经 Pub/Sub 通知
 ┌───────────────────────────┴─────────────────────────────┐
 │  Java Control Admin (:8081)   控制面                      │
 │  租户 · Key · 渠道 · 策略 · 四档定价 · 可观测性查询 API     │
@@ -52,9 +52,9 @@ Client / AI Agent
 - **连接池复用与超时分离**：全局共享 `http.Transport`（显式配置空闲连接上限与回收超时），将建连超时限制在 `DialContext` 拨号阶段，避免误杀慢同步请求；SSE 收到 `data: [DONE]` 后执行 `15 ms / 512 B` 有界尾部排空以兼顾连接复用与防挂死；同步响应超过 `8 MiB` 立即拒收并返回 `502`。
 
 ### 2. 双轨路由与配置热更新
-- **具名模型路由**：在候选池内按映射权重降序尝试，同权按渠道 ID 升序。权重表示优先顺序，不保证按比例分流。
-- **能力模型路由**：按候选渠道及权重复用一致性哈希环，使用 FNV-1a 和末位混合函数分散虚拟节点，支持按 Agent/Session 维度实现会话亲和路由，减少多轮对话在多渠道间的漂移；故障切换时沿环顺时针查找下一个健康节点。
-- **配置热更新**：Go 通过 Redis Pub/Sub 失效渠道与模型映射缓存，重订阅时全清。鉴权与限流策略每次请求查 Redis，单价由 Java Billing 在首次计价时读取。
+- **具名模型路由**：在候选池内按映射权重随机抽选。两个可用渠道权重为 1 和 3 时，首次选中的概率分别为 25% 和 75%。遇配置失效时排除该映射，再从剩余候选中抽选。
+- **能力模型路由**：按候选渠道及权重复用一致性哈希环，使用 FNV-1a 和64 位混合函数分散虚拟节点，支持按 Agent/Session 维度实现会话亲和路由，减少多轮对话在多渠道间的漂移；故障切换时沿环顺时针查找下一个健康节点。
+- **配置热更新**：Go 通过 Redis Pub/Sub 失效渠道与模型映射缓存，重订阅时全清。Java Billing 订阅同一主题的价格变更，调度时提前重试待计价批次，单价从 Redis 读取并在批内复用。已归档事件保留原金额。
 
 ### 3. 分布式两阶段限流与 Agent 工具预扣
 - **Redis Lua 滑动窗口**：多实例共享 60 秒 RPM/TPM 滑动窗口，进门预扣、流后按真实 `usage` 修正；余额不足在预扣前返回 402，选路失败释放 RPM 和 TPM，明确遭上游拒绝且没有不确定尝试时只退 TPM；支持 `NOSCRIPT` 自动重载。
@@ -73,6 +73,7 @@ Client / AI Agent
 llm-gateway/
 ├── gateway/                  # Go 数据面
 │   ├── cmd/gateway/          # 服务入口
+│   ├── cmd/billing-replay/   # 校验并重投失败的结算事件
 │   ├── cmd/perftest/         # 性能测试工具
 │   ├── cmd/pprof-capture/    # pprof 采样工具
 │   ├── cmd/sse-loadtest/     # SSE 并发压测工具
@@ -172,6 +173,21 @@ curl http://localhost:8080/v1/chat/completions \
 ```
 
 支持通过请求头 `X-Request-Id` 传入租户内幂等请求号，响应头返回 `X-Trace-Id` 用于链路排查。请求号用于账务去重，重复 HTTP 请求仍可能产生多次推理。计费单位：`cost_units / 100_000 = 1 CNY`。
+
+## 核对用量与回放
+
+上下文插件评测可以按 `X-Trace-Id` 关联客户端记录和网关事件，分别核对请求、上游尝试、Token 明细与 TPM 修正。关闭 Kafka 时，可从网关 JSON 日志中读取事件。这个模式不验证 MySQL 入账或供应商实际扣费。
+
+Kafka 发送失败或队列满时，网关将完整事件写入结构化日志。请使用受信任、已停止写入的原始网关日志，保持事件 ID 不变。默认只校验并统计符合条件的记录。确认 Kafka 目标环境和主题后，用 `-send` 显式投递。
+
+```bash
+cd gateway
+go run ./cmd/billing-replay -file /path/to/gateway.log
+KAFKA_BOOTSTRAP_SERVERS=localhost:9092 KAFKA_BILLING_TOPIC=ark.billing.events \
+  go run ./cmd/billing-replay -file /path/to/gateway.log -send
+```
+
+工具跳过成功事件、待核对审计和关闭 Kafka 时的本地评测日志。先校验全文件，再发送。中途失败可重跑，消费端按原事件 ID 和租户内请求号防重。发送计数只代表 Kafka 接收结果，最终请检查 `billing_event.status` 与余额。未归档事件按首次入账时的价格结算。
 
 ## 容器内网压测
 

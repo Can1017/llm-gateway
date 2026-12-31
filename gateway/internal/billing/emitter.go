@@ -14,6 +14,12 @@ import (
 	"github.com/Always-Swiftie/ArkGateway/gateway/internal/proxy/sse"
 )
 
+// Log message identifiers consumed by cmd/billing-replay, including older gateway logs.
+const (
+	ReplayDropped = "billing event dropped; logged for manual replay"
+	ReplayFailed  = "billing event produce failed; logged for manual replay"
+)
+
 // EmitterStats exposes live counters for observability and backpressure verification.
 type EmitterStats struct {
 	Enqueued  int64
@@ -214,7 +220,7 @@ func (e *Emitter) logDropped(ctx context.Context, event Event, reason string) {
 		)
 		return
 	}
-	e.logger.Error(ctx, observability.StageBilling, "billing event dropped; logged for manual replay",
+	e.logger.Error(ctx, observability.StageBilling, ReplayDropped,
 		slog.String("reason", reason),
 		slog.String("event_id", event.EventID),
 		slog.String("request_id", event.RequestID),
@@ -284,7 +290,7 @@ func (e *Emitter) deliver(ctx context.Context, event Event) {
 		return
 	}
 
-	e.logger.Error(ctx, observability.StageBilling, "billing event produce failed; logged for manual replay",
+	e.logger.Error(ctx, observability.StageBilling, ReplayFailed,
 		slog.String("error", lastErr.Error()),
 		slog.String("event_id", event.EventID),
 		slog.String("request_id", event.RequestID),
